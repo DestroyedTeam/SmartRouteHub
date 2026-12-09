@@ -225,6 +225,7 @@ def run_tests():
     assert ("DOMAIN", "imap.gmail.com") not in pruned_cl
     assert ("IP-CIDR", "74.125.0.0/16") in pruned_cl
     assert ("IP-CIDR", "74.125.23.188/32") not in pruned_cl
+    assert ("IP-CIDR6", "2001:4860::/32") in pruned_cl
 
     with tempfile.TemporaryDirectory() as td:
         store = ConfigStore(td)
@@ -1016,11 +1017,23 @@ def test_round2_fixes_and_antigfw_hardening():
         # Corrupted snapshot file without valid nodes dict must be rejected
         corrupt_vid = "v-corrupt-test"
         (store.audit_snapshots_dir / f"{corrupt_vid}.json").write_text('{"version_id": "wrong", "nodes": "not-a-dict"}')
+        bad_json_vid = "v-malformed-json"
+        (store.audit_snapshots_dir / f"{bad_json_vid}.json").write_text("{truncated json")
         idx_path = store.audit_snapshots_dir / "index.json"
         idx_obj = json.loads(idx_path.read_text())
         idx_obj["versions"].append({"version_id": corrupt_vid, "updated_at": 1})
+        idx_obj["versions"].append({"version_id": bad_json_vid, "updated_at": 1})
         idx_path.write_text(json.dumps(idx_obj))
         assert store.rollback_node_audit(corrupt_vid) is None
+        assert store.rollback_node_audit(bad_json_vid) is None
+
+        # SR-R3-03: write_node_audit rejects non-dict payload or non-dict nodes
+        for bad_payload in ("not-a-dict", {}, {"nodes": ["not-a-dict"]}):
+            try:
+                store.write_node_audit(bad_payload)
+                raise AssertionError(f"Expected ValueError for payload={bad_payload!r}")
+            except ValueError:
+                pass
 
         # Verify 0600 permissions on config, cache, snapshots, index
         for fpath in (
@@ -1081,6 +1094,38 @@ def test_round2_fixes_and_antigfw_hardening():
                 break
             time.sleep(0.05)
         assert calls == ["first", "second"], f"Expected coalesced 2 sequential runs, got {calls}"
+
+        # SR-R3-02: Exception in first run must NOT deadlock _worker_active or drop pending rerun!
+        err_started = threading.Event()
+        err_release = threading.Event()
+        err_calls = []
+
+        def flaky_run_audit(trigger_reason="manual", node_diff=None):
+            err_calls.append(trigger_reason)
+            if len(err_calls) == 1:
+                err_started.set()
+                err_release.wait(timeout=3)
+                raise RuntimeError("simulated run_audit crash")
+            return {"ok": True}
+
+        auditor3 = NodeAuditor(store)
+        auditor3.run_audit = flaky_run_audit
+        assert auditor3.trigger_async(trigger_reason="crash-1") is True
+        assert err_started.wait(timeout=2)
+        assert auditor3.trigger_async(trigger_reason="recover-2") is False
+        err_release.set()
+        for _ in range(50):
+            if len(err_calls) == 2 and not auditor3._worker_active:
+                break
+            time.sleep(0.05)
+        assert err_calls == ["crash-1", "recover-2"]
+        assert auditor3._worker_active is False
+        assert auditor3.trigger_async(trigger_reason="post-recover-3") is True
+        for _ in range(50):
+            if len(err_calls) == 3 and not auditor3._worker_active:
+                break
+            time.sleep(0.05)
+        assert err_calls == ["crash-1", "recover-2", "post-recover-3"] and auditor3._worker_active is False
 
         # 6. SR-R2-05 (part 2) & SR-R2-06: callback runs OUTSIDE _sync_lock + nested reality-opts diff + dup names
         lock_states = []

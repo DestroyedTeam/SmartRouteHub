@@ -415,7 +415,7 @@ class NodeAuditor:
                 audit = self.store.read_node_audit()
                 last_at = int(audit.get("updated_at", 0) or 0)
                 if not audit.get("nodes") or (time.time() - last_at) >= interval_h * 3600:
-                    self.run_audit()
+                    self.trigger_async(trigger_reason="scheduled")
             except Exception as e:
                 print(f"[audit] background loop error: {e}", flush=True)
             self._stop_event.wait(600)
@@ -440,7 +440,10 @@ class NodeAuditor:
         reason, diff = trigger_reason, node_diff
         try:
             while True:
-                self.run_audit(trigger_reason=reason, node_diff=diff)
+                try:
+                    self.run_audit(trigger_reason=reason, node_diff=diff)
+                except Exception as e:
+                    print(f"[audit] async worker run error ({reason}): {e}", flush=True)
                 with self._progress_lock:
                     nxt = self._pending_rerun
                     self._pending_rerun = None
@@ -450,8 +453,7 @@ class NodeAuditor:
                 reason, diff = nxt
         finally:
             with self._progress_lock:
-                if self._pending_rerun is None:
-                    self._worker_active = False
+                self._worker_active = False
 
     def _collect_all_unique_proxies(self) -> list[dict]:
         cfg = self.store.get_config()

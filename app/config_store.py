@@ -271,6 +271,8 @@ class ConfigStore:
 
     def write_node_audit(self, payload: dict, keep_versions: int = 5) -> str:
         """Atomically persist an immutable audit snapshot version, retain last N versions, and flip active pointer."""
+        if not isinstance(payload, dict) or not isinstance(payload.get("nodes"), dict):
+            raise ValueError("invalid audit payload: 'nodes' must be a dict")
         p = self.node_audit_path()
         ts = int(payload.get("updated_at") or time.time())
         raw_vid = str(payload.get("version_id") or "").strip()
@@ -341,7 +343,10 @@ class ConfigStore:
             known_ids = {str(v.get("version_id") or "") for v in idx.get("versions", [])}
             if vid not in known_ids or not snap_path.exists():
                 return None
-            data = json.loads(snap_path.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(snap_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                return None
             if not isinstance(data, dict) or not isinstance(data.get("nodes"), dict) or data.get("version_id") != vid:
                 return None
             self._write_json_atomic(self.node_audit_path(), data, mode=0o600)

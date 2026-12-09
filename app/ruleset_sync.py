@@ -139,7 +139,7 @@ def parse_upstream_ruleset(text: str, fmt: str) -> list[tuple[str, str]]:
                 continue
             rt = parts[0].upper()
             val = parts[1]
-            if rt in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR"):
+            if rt in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6"):
                 out.append((rt, val))
     return out
 
