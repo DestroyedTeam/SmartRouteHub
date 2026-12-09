@@ -36,6 +36,10 @@ class ConfigStore:
 
     def _load_or_init(self) -> dict:
         if self.config_path.exists():
+            try:
+                os.chmod(self.config_path, 0o600)
+            except OSError:
+                pass
             with open(self.config_path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
             return data
@@ -100,24 +104,46 @@ class ConfigStore:
             with open(p, "r", encoding="utf-8") as f:
                 return json.load(f)
 
+    @staticmethod
+    def _write_json_atomic(path: Path, data: dict, mode: int = 0o600) -> None:
+        tmp = path.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+
+    def _validate_version_id(self, version_id: str) -> Path | None:
+        """Strictly validate snapshot version_id: forbids '.', '..', 'index', or any path escape outside audit_snapshots_dir."""
+        vid = str(version_id or "").strip()
+        if not vid or vid.lower() == "index" or ".." in vid:
+            return None
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$", vid):
+            return None
+        root = self.audit_snapshots_dir.resolve()
+        cand = (self.audit_snapshots_dir / f"{vid}.json").resolve()
+        if cand.parent != root:
+            return None
+        return cand
+
     def write_upstream_cache(self, upstream_id: str, payload: dict, keep_history: int = 3) -> None:
         p = self.cache_path(upstream_id)
-        tmp = p.with_suffix(".json.tmp")
         safe = "".join(c for c in upstream_id if c.isalnum() or c in ("-", "_"))
         with self._lock:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, p)
+            self._write_json_atomic(p, payload, mode=0o600)
             # Retain last N known-good upstream snapshots so upstream failures never lose history
             if str(payload.get("last_status", "")).startswith("ok") and payload.get("proxies"):
                 hdir = self.upstream_history_dir / safe
                 hdir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(hdir, 0o700)
+                except OSError:
+                    pass
                 ts = int(payload.get("updated_at") or time.time())
                 hfile = hdir / f"u{ts}-{secrets.token_hex(2)}.json"
-                htmp = hfile.with_suffix(".json.tmp")
-                with open(htmp, "w", encoding="utf-8") as hf:
-                    json.dump(payload, hf, ensure_ascii=False, indent=2)
-                os.replace(htmp, hfile)
+                self._write_json_atomic(hfile, payload, mode=0o600)
                 existing = sorted(hdir.glob("u*.json"), key=lambda x: x.stat().st_mtime, reverse=True)
                 for old in existing[max(1, keep_history):]:
                     try:
@@ -166,11 +192,8 @@ class ConfigStore:
 
     def write_ruleset_cache(self, source_id: str, payload: dict) -> None:
         p = self.ruleset_cache_path(source_id)
-        tmp = p.with_suffix(".json.tmp")
         with self._lock:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, p)
+            self._write_json_atomic(p, payload, mode=0o600)
 
     def personal_rules_path(self) -> Path:
         return self.data_dir / "personal-rules.yaml"
@@ -228,11 +251,7 @@ class ConfigStore:
         return {"active_version": "", "versions": []}
 
     def _write_audit_index_unlocked(self, idx_data: dict) -> None:
-        idx_p = self.audit_index_path()
-        tmp = idx_p.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(idx_data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, idx_p)
+        self._write_json_atomic(self.audit_index_path(), idx_data, mode=0o600)
 
     def read_node_audit(self) -> dict:
         p = self.node_audit_path()
@@ -254,25 +273,25 @@ class ConfigStore:
         """Atomically persist an immutable audit snapshot version, retain last N versions, and flip active pointer."""
         p = self.node_audit_path()
         ts = int(payload.get("updated_at") or time.time())
-        ver_id = str(payload.get("version_id") or "").strip()
-        if not ver_id:
+        raw_vid = str(payload.get("version_id") or "").strip()
+        if raw_vid:
+            snap_path = self._validate_version_id(raw_vid)
+            if snap_path is None:
+                raise ValueError(f"invalid audit version_id: {raw_vid!r}")
+            ver_id = raw_vid
+        else:
             ver_id = f"v{time.strftime('%Y%m%d-%H%M%S', time.gmtime(ts))}-{secrets.token_hex(2)}"
+            snap_path = self._validate_version_id(ver_id)
+            assert snap_path is not None
         snap_payload = copy.deepcopy(payload)
         snap_payload["version_id"] = ver_id
 
         with self._lock:
-            # 1. Write immutable snapshot file atomically
-            snap_path = self.audit_snapshots_dir / f"{ver_id}.json"
-            snap_tmp = snap_path.with_suffix(".json.tmp")
-            with open(snap_tmp, "w", encoding="utf-8") as sf:
-                json.dump(snap_payload, sf, ensure_ascii=False, indent=2)
-            os.replace(snap_tmp, snap_path)
+            # 1. Write immutable snapshot file atomically (0600)
+            self._write_json_atomic(snap_path, snap_payload, mode=0o600)
 
             # 2. Atomically flip live active snapshot (readers never block or see half-written state)
-            tmp = p.with_suffix(".json.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(snap_payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, p)
+            self._write_json_atomic(p, snap_payload, mode=0o600)
 
             # 3. Update version index & prune older snapshots beyond keep_versions
             idx = self._read_audit_index_unlocked()
@@ -291,8 +310,8 @@ class ConfigStore:
             versions = versions[:keep_n]
             for old in to_prune:
                 old_id = str(old.get("version_id") or "")
-                if old_id and re.match(r"^[A-Za-z0-9._-]+$", old_id):
-                    old_f = self.audit_snapshots_dir / f"{old_id}.json"
+                old_f = self._validate_version_id(old_id)
+                if old_f is not None:
                     try:
                         old_f.unlink()
                     except OSError:
@@ -312,21 +331,20 @@ class ConfigStore:
             return {"active_version": active, "versions": versions}
 
     def rollback_node_audit(self, version_id: str) -> dict | None:
-        """Atomically promote a retained immutable audit snapshot back to active live state."""
+        """Atomically promote a retained immutable audit snapshot back to active live state (SR-R2-03 hardened)."""
         vid = str(version_id or "").strip()
-        if not vid or not re.match(r"^[A-Za-z0-9._-]+$", vid):
+        snap_path = self._validate_version_id(vid)
+        if snap_path is None:
             return None
-        snap_path = self.audit_snapshots_dir / f"{vid}.json"
         with self._lock:
-            if not snap_path.exists():
+            idx = self._read_audit_index_unlocked()
+            known_ids = {str(v.get("version_id") or "") for v in idx.get("versions", [])}
+            if vid not in known_ids or not snap_path.exists():
                 return None
             data = json.loads(snap_path.read_text(encoding="utf-8"))
-            p = self.node_audit_path()
-            tmp = p.with_suffix(".json.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, p)
-            idx = self._read_audit_index_unlocked()
+            if not isinstance(data, dict) or not isinstance(data.get("nodes"), dict) or data.get("version_id") != vid:
+                return None
+            self._write_json_atomic(self.node_audit_path(), data, mode=0o600)
             idx["active_version"] = vid
             self._write_audit_index_unlocked(idx)
             return data

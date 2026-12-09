@@ -377,6 +377,7 @@ class NodeAuditor:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._progress_lock = threading.Lock()
+        self._worker_active = False
         self._pending_rerun: tuple[str, dict | None] | None = None
         self._progress = {
             "running": False,
@@ -421,10 +422,11 @@ class NodeAuditor:
 
     def trigger_async(self, trigger_reason: str = "manual", node_diff: dict | None = None) -> bool:
         with self._progress_lock:
-            if self._progress.get("running"):
-                # Coalesce concurrent upstream/manual trigger into a single queued follow-up audit
+            if self._worker_active or self._progress.get("running"):
+                # SR-R2-05: Atomically coalesce concurrent triggers before worker thread even enters run_audit
                 self._pending_rerun = (trigger_reason, node_diff)
                 return False
+            self._worker_active = True
         t = threading.Thread(
             target=self._run_with_followup,
             args=(trigger_reason, node_diff),
@@ -436,14 +438,20 @@ class NodeAuditor:
 
     def _run_with_followup(self, trigger_reason: str, node_diff: dict | None) -> None:
         reason, diff = trigger_reason, node_diff
-        while True:
-            self.run_audit(trigger_reason=reason, node_diff=diff)
+        try:
+            while True:
+                self.run_audit(trigger_reason=reason, node_diff=diff)
+                with self._progress_lock:
+                    nxt = self._pending_rerun
+                    self._pending_rerun = None
+                    if not nxt:
+                        self._worker_active = False
+                        return
+                reason, diff = nxt
+        finally:
             with self._progress_lock:
-                nxt = self._pending_rerun
-                self._pending_rerun = None
-            if not nxt:
-                break
-            reason, diff = nxt
+                if self._pending_rerun is None:
+                    self._worker_active = False
 
     def _collect_all_unique_proxies(self) -> list[dict]:
         cfg = self.store.get_config()

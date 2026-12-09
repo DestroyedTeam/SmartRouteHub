@@ -7,7 +7,7 @@ import re
 import yaml
 
 from .config_store import ConfigStore
-from .countries import COUNTRY_BY_CODE, DYNAMIC_COUNTRY_CODES, detect_country_code
+from .countries import CORE_COUNTRY_CODES, COUNTRY_BY_CODE, DYNAMIC_COUNTRY_CODES, detect_country_code
 from .rules import (
     DEFAULT_PERSONAL_DIRECT_RULES,
     DEFAULT_PERSONAL_PROCESS_DIRECT_RULES,
@@ -358,6 +358,8 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
     kr = rank_nodes(drop_abnormal([n for n in airport_nodes if REGION_RES["KR"].search(n)] + [n for n in ur_ranked if REGION_RES["KR"].search(n)]))
 
     # Dynamic auto-discovery for any non-core country present in synced upstreams (DE, FR, NL, CA, AU, TR, AR, IN, BR, MY, ...)
+    # SR-R2-01: Explicitly skip CORE_COUNTRY_CODES & PK even when their abnormal nodes were filtered by drop_abnormal,
+    # and never build an all-dead 🌍 其他地区 ghost group!
     core_assigned = set(hk) | set(jp_air) | set(sg_air) | set(us) | set(tw) | set(uk) | set(kr) | set(pk_nodes)
     dyn_buckets: dict[str, list[str]] = {}
     unassigned_other: list[str] = []
@@ -368,19 +370,24 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
         raw = meta.get("raw_name", n)
         gc = (meta.get("audit") or {}).get("google_country", "")
         code = detect_country_code(raw, gc)
+        if code in CORE_COUNTRY_CODES or code == "PK":
+            continue
         if code in COUNTRY_BY_CODE and code in DYNAMIC_COUNTRY_CODES:
             dyn_buckets.setdefault(code, []).append(n)
-        else:
+        elif not (has_audit and node_status(n) == "abnormal"):
             unassigned_other.append(n)
 
     dynamic_countries: list[tuple[str, str, str, list[str]]] = []
     for code in DYNAMIC_COUNTRY_CODES:
-        members = rank_nodes(drop_abnormal(dyn_buckets.get(code, [])))
+        cand = dyn_buckets.get(code, [])
+        if has_audit:
+            cand = [n for n in cand if node_status(n) != "abnormal"]
+        members = rank_nodes(cand)
         if members:
             cdef = COUNTRY_BY_CODE[code]
             dynamic_countries.append((code, cdef.group_name, cdef.probe_url, _uniq(members)))
 
-    other = rank_nodes(drop_abnormal(unassigned_other))
+    other = rank_nodes(unassigned_other)
     all_names = rank_nodes(ur_ranked + airport_nodes + pk_nodes)
 
     return {
@@ -473,7 +480,7 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
         for rtype, val in pr["process_direct"]:
             rules.append(f"{rtype},{val},DIRECT")
         for rtype, val in pr["direct"]:
-            if rtype == "IP-CIDR":
+            if rtype in ("IP-CIDR", "IP-CIDR6"):
                 rules.append(f"{rtype},{val},DIRECT,no-resolve")
             else:
                 rules.append(f"{rtype},{val},DIRECT")
@@ -489,6 +496,10 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
             "(DOMAIN-KEYWORD,youtube)",
             "(DOMAIN-SUFFIX,googlevideo.com)",
             "(DOMAIN-SUFFIX,gstatic.com)",
+            "(DOMAIN-SUFFIX,gvt1.com)",
+            "(DOMAIN-SUFFIX,gvt2.com)",
+            "(DOMAIN-SUFFIX,1e100.net)",
+            "(DOMAIN-SUFFIX,goog)",
             "(DOMAIN-SUFFIX,openai.com)",
             "(DOMAIN-SUFFIX,chatgpt.com)",
             "(DOMAIN-SUFFIX,anthropic.com)",
@@ -498,19 +509,19 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
 
     # Authoritative merged Google/Google-CN/GoogleFCM/YouTube/AI rules MUST precede LAN_AND_CN_DIRECT_RULES & GEOIP,CN
     for rtype, val in get_merged_ai_google_rules(store):
-        if rtype == "IP-CIDR":
+        if rtype in ("IP-CIDR", "IP-CIDR6"):
             rules.append(f"{rtype},{val},{ai_group},no-resolve")
         else:
             rules.append(f"{rtype},{val},{ai_group}")
 
     for rtype, val in GLOBAL_PROXY_RULES:
-        if rtype == "IP-CIDR":
+        if rtype in ("IP-CIDR", "IP-CIDR6"):
             rules.append(f"{rtype},{val},{main_group},no-resolve")
         else:
             rules.append(f"{rtype},{val},{main_group}")
 
     for rtype, val in LAN_AND_CN_DIRECT_RULES:
-        if rtype == "IP-CIDR":
+        if rtype in ("IP-CIDR", "IP-CIDR6"):
             rules.append(f"{rtype},{val},DIRECT,no-resolve")
         else:
             rules.append(f"{rtype},{val},DIRECT")
@@ -711,6 +722,17 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
         "unified-delay": True,
         "tcp-concurrent": True,
         "find-process-mode": "strict",
+        "sniffer": {
+            "enable": True,
+            "parse-pure-ip": True,
+            "override-destination": True,
+            "sniff": {
+                "HTTP": {"ports": [80, "8080-8880"], "override-destination": True},
+                "TLS": {"ports": [443, 8443]},
+                "QUIC": {"ports": [443, 8443]},
+            },
+            "skip-domain": ["Mijia Cloud", "+.push.apple.com"],
+        },
         "dns": {
             "enable": True,
             "ipv6": False,
@@ -813,22 +835,22 @@ def compile_shadowrocket_ruleset(profile: dict, category: str, store: ConfigStor
     if category == "personal-direct":
         if pr:
             for rtype, val in pr["direct"]:
-                lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+                lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "direct":
         if pr:
             for rtype, val in pr["direct"]:
-                lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+                lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
         for rtype, val in LAN_AND_CN_DIRECT_RULES:
-            lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "ai-google":
         for rtype, val in get_merged_ai_google_rules(store):
-            lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "proxy":
         if pr:
             for rtype, val in pr["proxy"]:
                 lines.append(f"{rtype},{val}")
         for rtype, val in GLOBAL_PROXY_RULES:
-            lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "reject":
         if pr:
             for rtype, val in pr["reject"]:
@@ -955,9 +977,16 @@ def compile_shadowrocket_conf(
             skip_proxy += f", {d}, *.{d}"
 
     audit_data = store.read_node_audit()
-    # SR-F02: Gate dynamic ^✅ regex on show_status_badge (not show_speed_in_name!)
+    # SR-F02 / SR-R2-02: Gate dynamic regex on show_status_badge & match emoji vs ASCII badge_style!
     use_dynamic_tags = bool(audit_data.get("nodes")) and bool(profile.get("show_status_badge", True))
-    if use_dynamic_tags:
+    use_ascii_badge = str(profile.get("badge_style", "emoji") or "emoji").strip().lower() == "ascii"
+    if use_dynamic_tags and use_ascii_badge:
+        re_us_clean = r"^\[OK\](?!.*UR-).*(US|美国)"
+        re_jp_clean = r"^\[OK\](?!.*UR-).*(JP|日本)"
+        re_sg_clean = r"^\[OK\](?!.*UR-).*(SG|新加坡)"
+        re_us_infi = r"^\[OK\].*\[AnyTLS\].*US"
+        re_alive_guard = r"^(?!\[WARN\])(?!.*(剩余|到期|INFI|無法|官網))"
+    elif use_dynamic_tags:
         # Zero-maintenance dynamic regex: matches ECS 8h-verified clean nodes tagged with leading ✅ automatically!
         re_us_clean = r"^✅(?!.*UR-).*(US|美国)"
         re_jp_clean = r"^✅(?!.*UR-).*(JP|日本)"
@@ -1026,6 +1055,10 @@ def compile_shadowrocket_conf(
             "(DOMAIN-KEYWORD,youtube)",
             "(DOMAIN-SUFFIX,googlevideo.com)",
             "(DOMAIN-SUFFIX,gstatic.com)",
+            "(DOMAIN-SUFFIX,gvt1.com)",
+            "(DOMAIN-SUFFIX,gvt2.com)",
+            "(DOMAIN-SUFFIX,1e100.net)",
+            "(DOMAIN-SUFFIX,goog)",
             "(DOMAIN-SUFFIX,openai.com)",
             "(DOMAIN-SUFFIX,chatgpt.com)",
             "(DOMAIN-SUFFIX,anthropic.com)",
@@ -1047,17 +1080,17 @@ def compile_shadowrocket_conf(
     else:
         if pr:
             for rtype, val in pr["direct"]:
-                lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+                lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
             for rtype, val in pr["proxy"]:
                 lines.append(f"{rtype},{val},{SR_MAIN}")
             for rtype, val in pr["reject"]:
                 lines.append(f"{rtype},{val},REJECT")
         for rtype, val in get_merged_ai_google_rules(store):
-            lines.append(f"{rtype},{val},{SR_AI},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{SR_AI}")
+            lines.append(f"{rtype},{val},{SR_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_AI}")
         for rtype, val in GLOBAL_PROXY_RULES:
-            lines.append(f"{rtype},{val},{SR_MAIN},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{SR_MAIN}")
+            lines.append(f"{rtype},{val},{SR_MAIN},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_MAIN}")
         for rtype, val in LAN_AND_CN_DIRECT_RULES:
-            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
 
     lines.extend([
         "GEOIP,CN,DIRECT",
@@ -1255,7 +1288,7 @@ def _rules_to_singbox_route(rule_tuples: list[tuple[str, str]], outbound: str) -
             suffixes.append(val)
         elif rtype == "DOMAIN-KEYWORD":
             keywords.append(val)
-        elif rtype == "IP-CIDR":
+        elif rtype in ("IP-CIDR", "IP-CIDR6"):
             cidrs.append(val)
     out = []
     if domains or suffixes or keywords:
@@ -1421,7 +1454,7 @@ def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = Fa
             "network": "udp",
             "port": [443],
             "domain_keyword": ["google", "youtube"],
-            "domain_suffix": ["googlevideo.com", "gstatic.com", "openai.com", "chatgpt.com", "anthropic.com", "claude.ai"],
+            "domain_suffix": ["googlevideo.com", "gstatic.com", "gvt1.com", "gvt2.com", "1e100.net", "goog", "openai.com", "chatgpt.com", "anthropic.com", "claude.ai"],
             "action": "reject",
         })
     pr = get_personal_rules(store) if profile.get("include_personal_rules", False) else None
@@ -1714,18 +1747,18 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
 
     if pr:
         for rtype, val in pr["direct"]:
-            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
         for rtype, val in pr["proxy"]:
             lines.append(f"{rtype},{val},{G_MAIN}")
         for rtype, val in pr["reject"]:
             lines.append(f"{rtype},{val},REJECT")
 
     for rtype, val in get_merged_ai_google_rules(store):
-        lines.append(f"{rtype},{val},{G_AI},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{G_AI}")
+        lines.append(f"{rtype},{val},{G_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_AI}")
     for rtype, val in GLOBAL_PROXY_RULES:
-        lines.append(f"{rtype},{val},{G_MAIN},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{G_MAIN}")
+        lines.append(f"{rtype},{val},{G_MAIN},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_MAIN}")
     for rtype, val in LAN_AND_CN_DIRECT_RULES:
-        lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+        lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
 
     lines.extend([
         "GEOIP,CN,DIRECT",

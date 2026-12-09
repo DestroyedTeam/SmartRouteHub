@@ -37,19 +37,31 @@ def parse_userinfo_header(header_val: str) -> dict:
 
 
 def _proxy_fingerprint(p: dict) -> str:
-    """Stable hash of core transport fields to detect real server/port/credential changes."""
-    core = {
-        k: p.get(k)
-        for k in ("type", "server", "port", "password", "uuid", "cipher", "sni", "servername", "network", "flow")
-        if p.get(k) is not None
-    }
-    return hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    """Stable hash of full normalized proxy transport fields (excluding name & internal _ keys; SR-R2-06)."""
+    core = {k: v for k, v in p.items() if k != "name" and not str(k).startswith("_") and v is not None}
+    return hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def _dedup_proxy_map(proxies: list[dict]) -> dict[str, str]:
+    """Build deterministic unique-name -> fingerprint map matching compilers.py (#2/#3 suffix for duplicate names)."""
+    out: dict[str, str] = {}
+    for p in proxies:
+        base = str(p.get("name", "")).strip()
+        if not base or INFO_NODE_RE.search(base):
+            continue
+        name = base
+        idx = 2
+        while name in out:
+            name = f"{base} #{idx}"
+            idx += 1
+        out[name] = _proxy_fingerprint(p)
+    return out
 
 
 def compute_node_diff(old_proxies: list[dict], new_proxies: list[dict]) -> dict:
     """Compute added, removed, changed nodes and newly appearing country codes between upstream refreshes."""
-    old_map = {str(p.get("name", "")).strip(): _proxy_fingerprint(p) for p in old_proxies if p.get("name") and not INFO_NODE_RE.search(str(p.get("name", "")))}
-    new_map = {str(p.get("name", "")).strip(): _proxy_fingerprint(p) for p in new_proxies if p.get("name") and not INFO_NODE_RE.search(str(p.get("name", "")))}
+    old_map = _dedup_proxy_map(old_proxies)
+    new_map = _dedup_proxy_map(new_proxies)
     added = sorted(n for n in new_map if n not in old_map)
     removed = sorted(n for n in old_map if n not in new_map)
     changed = sorted(n for n in new_map if n in old_map and new_map[n] != old_map[n])
@@ -124,6 +136,8 @@ class UpstreamSyncer:
         return results
 
     def sync_one(self, upstream_id: str) -> dict:
+        notify_diff: dict | None = None
+        result: dict
         with self._sync_lock:
             cfg = self.store.get_config()
             u = next((x for x in cfg.get("upstreams", []) if x["id"] == upstream_id), None)
@@ -146,6 +160,7 @@ class UpstreamSyncer:
                     attempts.append(("relay", {"http": relay_url, "https": relay_url}))
 
             last_err = ""
+            succeeded = False
             for mode, proxies_arg in attempts:
                 try:
                     resp = requests.get(
@@ -183,28 +198,35 @@ class UpstreamSyncer:
                     self.store.write_upstream_cache(upstream_id, payload, keep_history=3)
                     if not u.get("use_relay"):
                         self.rebuild_relay_config()
-                    # Automatically trigger full-fleet node audit when upstream node set changes (or first load)
-                    if self.on_nodes_changed and (diff["has_changes"] or not old_cache.get("proxies")):
-                        try:
-                            self.on_nodes_changed(upstream_id, diff)
-                        except Exception as cb_err:
-                            print(f"[sync] on_nodes_changed callback error: {cb_err}", flush=True)
-                    return {"ok": True, "mode": mode, "count": len(usable), "userinfo": userinfo, "diff": diff}
+                    if diff["has_changes"] or not old_cache.get("proxies"):
+                        notify_diff = diff
+                    result = {"ok": True, "mode": mode, "count": len(usable), "userinfo": userinfo, "diff": diff}
+                    succeeded = True
+                    break
                 except Exception as e:
                     last_err = f"{mode}: {e}"
 
-            # Stale-safe preservation: keep last known-good proxies intact when upstream breaks/dies
-            old_cache["last_attempt_at"] = now
-            old_cache["last_status"] = "stale_error" if old_cache.get("proxies") else "error"
-            old_cache["last_error"] = last_err
-            old_cache["consecutive_failures"] = int(old_cache.get("consecutive_failures", 0) or 0) + 1
-            self.store.write_upstream_cache(upstream_id, old_cache, keep_history=3)
-            return {
-                "ok": False,
-                "error": last_err,
-                "stale_count": len(old_cache.get("proxies", [])),
-                "consecutive_failures": old_cache["consecutive_failures"],
-            }
+            if not succeeded:
+                # Stale-safe preservation: keep last known-good proxies intact when upstream breaks/dies
+                old_cache["last_attempt_at"] = now
+                old_cache["last_status"] = "stale_error" if old_cache.get("proxies") else "error"
+                old_cache["last_error"] = last_err
+                old_cache["consecutive_failures"] = int(old_cache.get("consecutive_failures", 0) or 0) + 1
+                self.store.write_upstream_cache(upstream_id, old_cache, keep_history=3)
+                result = {
+                    "ok": False,
+                    "error": last_err,
+                    "stale_count": len(old_cache.get("proxies", [])),
+                    "consecutive_failures": old_cache["consecutive_failures"],
+                }
+
+        # SR-R2-05: Invoke callback strictly AFTER releasing _sync_lock to prevent re-entrant deadlocks
+        if notify_diff is not None and self.on_nodes_changed:
+            try:
+                self.on_nodes_changed(upstream_id, notify_diff)
+            except Exception as cb_err:
+                print(f"[sync] on_nodes_changed callback error: {cb_err}", flush=True)
+        return result
 
     def rebuild_relay_config(self) -> bool:
         """Build a minimal localhost-only mihomo config from direct-fetchable upstream proxies (e.g. Liangxin)."""
@@ -261,6 +283,10 @@ class UpstreamSyncer:
         tmp = relay_path.with_suffix(".yaml.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             yaml.safe_dump(mihomo_cfg, f, allow_unicode=True, sort_keys=False, width=1000)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, relay_path)
 
         # Hot-reload mihomo if running

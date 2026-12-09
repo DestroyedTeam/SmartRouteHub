@@ -817,14 +817,19 @@ def test_http_server_karing_ua_auth_versions_and_log_redaction():
             assert "[CN] [AnyTLS]🇺🇸 US 01ᴬ · 18Mbps" in ka_names
             assert "[WARN] [AnyTLS]🇺🇸 US 01ᴮ · 5Mbps" in ka_names
 
-            # 8. /auto UA routing
-            assert "shadowrocket" in requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Shadowrocket/2000"}, timeout=5).headers.get("Content-Disposition", "").lower() or True
+            # 8. /auto UA routing (SR-R2-04: real assertions, zero `or True`)
+            r_auto_sr = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Shadowrocket/2000"}, timeout=5)
+            assert r_auto_sr.status_code == 200
+            assert "-sr.yaml" in r_auto_sr.headers.get("Content-Disposition", "").lower()
+            sr_doc = yaml.safe_load(r_auto_sr.text)
+            assert isinstance(sr_doc.get("proxies"), list) and len(sr_doc["proxies"]) >= 3
+            assert "proxy-groups" not in sr_doc
             r_auto_sf = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Surfboard/2.37"}, timeout=5)
-            assert r_auto_sf.text.startswith("#!MANAGED-CONFIG")
+            assert r_auto_sf.status_code == 200 and r_auto_sf.text.startswith("#!MANAGED-CONFIG")
             r_auto_sb = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "HiddifyNext/5.9"}, timeout=5)
-            assert "outbounds" in r_auto_sb.json()
+            assert r_auto_sb.status_code == 200 and "outbounds" in r_auto_sb.json()
             r_auto_cl = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "clash-verge/2.0"}, timeout=5)
-            assert "proxy-groups" in yaml.safe_load(r_auto_cl.text)
+            assert r_auto_cl.status_code == 200 and "proxy-groups" in yaml.safe_load(r_auto_cl.text)
 
             # 9. Audit versions & atomic rollback via admin API (header auth)
             hdr = {"X-Admin-Token": admin_tok}
@@ -890,10 +895,234 @@ def test_karing_badge_unicode_length_and_upstream_callback():
         assert "rules" not in cached and "proxy-groups" not in cached and len(cached["proxies"]) == 1
 
 
+def test_round2_fixes_and_antigfw_hardening():
+    """SR-R2-01..SR-R2-08 regression lock + Google AS15169/CN IP-CIDR6 & sniffer hardening."""
+    import os
+    import requests
+    import stat
+    import threading
+    from unittest.mock import MagicMock, patch
+    from app.compilers import (
+        classify_nodes,
+        compile_clash_meta,
+        compile_shadowrocket_conf,
+        compile_singbox_json,
+        compile_surfboard_conf,
+    )
+    from app.countries import COUNTRY_DEFS
+    from app.node_auditor import NodeAuditor, _compute_scores
+    from app.upstream_sync import UpstreamSyncer, compute_node_diff
+    from app.web_ui import render_web_ui
+
+    # 1. SR-R2-02 (part 1): 37-country regex word-boundary check — zero false cross-matches on IEPL / DEDICATED
+    tricky_names = [
+        ("🇸🇬新加坡专线01|IEPL", "SG"),
+        ("🇺🇸美国高速01|BGP|DEDICATED", "US"),
+        ("[AnyTLS]🇸🇬 SG 01ᴬ", "SG"),
+        ("🇯🇵日本高速01|BGP|CUCM", "JP"),
+    ]
+    for node_name, expected_code in tricky_names:
+        for cdef in COUNTRY_DEFS:
+            if cdef.code == expected_code:
+                continue
+            assert not re.search(cdef.sr_regex, node_name), f"sr_regex for {cdef.code} false-matched {node_name}"
+            assert not cdef.name_re.search(node_name), f"name_re for {cdef.code} false-matched {node_name}"
+
+    # 2. SR-R2-01 + SR-R2-02 (part 2) + Google IP-CIDR6 + sniffer
+    with tempfile.TemporaryDirectory() as td:
+        store = ConfigStore(td)
+        cfg = store.get_config()
+        cfg["upstreams"] = [{"id": "u1", "name": "U1", "url": "https://example.invalid/u1", "enabled": True}]
+        cfg["profiles"] = [{
+            "id": "p-r2",
+            "name": "R2 Test",
+            "token": "tok-r2-test",
+            "upstream_ids": ["u1"],
+            "custom_node_ids": [],
+            "include_personal_rules": False,
+            "show_status_badge": True,
+            "show_speed_in_name": True,
+            "badge_style": "emoji",
+            "ai_google_default": "us_sticky",
+        }]
+        store.save_config(cfg)
+        store.write_upstream_cache("u1", {
+            "proxies": [
+                {"name": "🇯🇵日本高速01|CTCU|0.5x", "type": "trojan", "server": "jp-dead.example", "port": 443, "password": "p"},
+                {"name": "🇸🇬新加坡高速06|BGP|CTCU", "type": "trojan", "server": "sg-dead.example", "port": 443, "password": "p"},
+                {"name": "[AnyTLS]🇺🇸 US 02ᴬ", "type": "anytls", "server": "us.example", "port": 443, "password": "p"},
+                {"name": "🇸🇬新加坡专线01|IEPL", "type": "trojan", "server": "sg.example", "port": 443, "password": "p"},
+            ],
+            "userinfo": {},
+            "updated_at": int(time.time()),
+        })
+        store.write_node_audit({
+            "version_id": "v-r2-01",
+            "updated_at": int(time.time()),
+            "summary": {"total": 4, "clean": 2, "poisoned": 0, "abnormal": 2},
+            "nodes": {
+                "🇯🇵日本高速01|CTCU|0.5x": _compute_scores({"name": "🇯🇵日本高速01|CTCU|0.5x", "status": "abnormal", "region": "JP", "speed_mbps": 0.0, "latency_ms": 0}),
+                "🇸🇬新加坡高速06|BGP|CTCU": _compute_scores({"name": "🇸🇬新加坡高速06|BGP|CTCU", "status": "abnormal", "region": "SG", "speed_mbps": 0.0, "latency_ms": 0}),
+                "[AnyTLS]🇺🇸 US 02ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 02ᴬ", "status": "clean", "region": "US", "speed_mbps": 35.0, "latency_ms": 110}),
+                "🇸🇬新加坡专线01|IEPL": _compute_scores({"name": "🇸🇬新加坡专线01|IEPL", "status": "clean", "region": "SG", "speed_mbps": 28.0, "latency_ms": 60}),
+            },
+        })
+
+        prof = dict(store.get_config()["profiles"][0])
+        # Abnormal core nodes must NOT spawn 🌍 其他地区 ghost group
+        clash_text, _ = compile_clash_meta(store, prof)
+        clash_doc = yaml.safe_load(clash_text)
+        group_names = [g["name"] for g in clash_doc["proxy-groups"]]
+        assert "🌍 其他地区" not in group_names
+        assert "🇮🇪 爱尔兰节点" not in group_names
+        assert "🇵🇱 波兰节点" not in group_names
+
+        # Sniffer enabled + Google CN 203.208.32.0/19 + AS15169 IPv4/IPv6 strictly precede GEOIP,CN,DIRECT
+        assert clash_doc["sniffer"]["enable"] is True
+        assert clash_doc["sniffer"]["parse-pure-ip"] is True
+        rules = clash_doc["rules"]
+        idx_geo = rules.index("GEOIP,CN,DIRECT")
+        idx_gcn = next(i for i, r in enumerate(rules) if r.startswith("IP-CIDR,203.208.32.0/19,"))
+        idx_g142 = next(i for i, r in enumerate(rules) if r.startswith("IP-CIDR,142.250.0.0/15,"))
+        idx_gv6 = next(i for i, r in enumerate(rules) if r.startswith("IP-CIDR6,2404:6800::/32,"))
+        assert idx_gcn < idx_geo and idx_g142 < idx_geo and idx_gv6 < idx_geo
+
+        # Shadowrocket ASCII badge_style emits ^\[OK\] and ^(?!\[WARN\]) matching [OK] nodes
+        prof_ascii = dict(prof)
+        prof_ascii["badge_style"] = "ascii"
+        sr_ascii = compile_shadowrocket_conf(store, prof_ascii)
+        assert r"policy-regex-filter=^\[OK\](?!.*UR-).*(US|美国)" in sr_ascii
+        assert r"policy-regex-filter=^(?!\[WARN\])" in sr_ascii
+        assert "IP-CIDR,203.208.32.0/19,🤖 AI-GOOGLE,no-resolve" in sr_ascii
+        assert "IP-CIDR6,2404:6800::/32,🤖 AI-GOOGLE,no-resolve" in sr_ascii
+
+        # Sing-box & Surfboard carry Google CN IP-CIDR & IPv6 CIDR
+        sb_doc = json.loads(compile_singbox_json(store, prof)[0])
+        sb_cidrs = [c for r in sb_doc["route"]["rules"] for c in r.get("ip_cidr", [])]
+        assert "203.208.32.0/19" in sb_cidrs and "2404:6800::/32" in sb_cidrs
+        sf_txt, _ = compile_surfboard_conf(store, prof)
+        assert "IP-CIDR,203.208.32.0/19," in sf_txt and "IP-CIDR6,2404:6800::/32," in sf_txt
+
+        # 3. SR-R2-03 & SR-R2-07: rollback allowlist + version_id validation + 0600 file perms
+        assert store.rollback_node_audit("index") is None
+        assert store.rollback_node_audit("../hub-config") is None
+        for bad_vid in ("index", "../escape", "a/b", "bad.id", ""):
+            try:
+                store.write_node_audit({"version_id": bad_vid, "nodes": {}})
+                if bad_vid != "":
+                    raise AssertionError(f"Expected ValueError for version_id={bad_vid!r}")
+            except ValueError:
+                pass
+        # Corrupted snapshot file without valid nodes dict must be rejected
+        corrupt_vid = "v-corrupt-test"
+        (store.audit_snapshots_dir / f"{corrupt_vid}.json").write_text('{"version_id": "wrong", "nodes": "not-a-dict"}')
+        idx_path = store.audit_snapshots_dir / "index.json"
+        idx_obj = json.loads(idx_path.read_text())
+        idx_obj["versions"].append({"version_id": corrupt_vid, "updated_at": 1})
+        idx_path.write_text(json.dumps(idx_obj))
+        assert store.rollback_node_audit(corrupt_vid) is None
+
+        # Verify 0600 permissions on config, cache, snapshots, index
+        for fpath in (
+            store.config_path,
+            store.node_audit_path(),
+            store.audit_snapshots_dir / "index.json",
+            store.audit_snapshots_dir / "v-r2-01.json",
+            store.cache_dir / "u1.json",
+        ):
+            mode = stat.S_IMODE(os.stat(fpath).st_mode)
+            assert mode == 0o600, f"Expected 0600 on {fpath}, got {oct(mode)}"
+
+        # 4. SR-R2-04: REAL NodeAuditor.run_audit Outage Promotion Guard test (no fake bypass)
+        store.write_node_audit({
+            "version_id": "v-healthy-prev",
+            "updated_at": int(time.time()) - 10,
+            "summary": {"total": 4, "clean": 3, "poisoned": 0, "abnormal": 1},
+            "nodes": {
+                "N1": _compute_scores({"name": "N1", "status": "clean", "region": "US", "speed_mbps": 20.0, "latency_ms": 100}),
+                "N2": _compute_scores({"name": "N2", "status": "clean", "region": "JP", "speed_mbps": 20.0, "latency_ms": 80}),
+                "N3": _compute_scores({"name": "N3", "status": "clean", "region": "SG", "speed_mbps": 20.0, "latency_ms": 60}),
+            },
+        })
+        auditor = NodeAuditor(store)
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        with patch("app.node_auditor.find_mihomo_binary", return_value="/usr/bin/true"), \
+             patch("app.node_auditor.subprocess.Popen", return_value=fake_proc), \
+             patch("app.node_auditor.time.sleep", return_value=None), \
+             patch("app.node_auditor.requests.get", side_effect=requests.ConnectionError("simulated outage")), \
+             patch("app.node_auditor.requests.post", side_effect=requests.ConnectionError("simulated outage")):
+            outage_res = auditor.run_audit()
+        assert outage_res.get("rejected_outage") is True
+        active_after = store.read_node_audit()
+        assert active_after["version_id"] == "v-healthy-prev"
+        assert set(active_after["nodes"].keys()) == {"N1", "N2", "N3"}
+
+        # 5. SR-R2-05 (part 1): NodeAuditor.trigger_async concurrency coalesce (never drops pending rerun)
+        started_first = threading.Event()
+        release_first = threading.Event()
+        calls = []
+
+        def fake_run_audit(trigger_reason="manual", node_diff=None):
+            calls.append(trigger_reason)
+            if len(calls) == 1:
+                started_first.set()
+                release_first.wait(timeout=3)
+            return {"ok": True}
+
+        auditor2 = NodeAuditor(store)
+        auditor2.run_audit = fake_run_audit
+        assert auditor2.trigger_async(trigger_reason="first") is True
+        assert started_first.wait(timeout=2)
+        assert auditor2.trigger_async(trigger_reason="second") is False
+        release_first.set()
+        for _ in range(50):
+            if len(calls) == 2 and not auditor2._worker_active:
+                break
+            time.sleep(0.05)
+        assert calls == ["first", "second"], f"Expected coalesced 2 sequential runs, got {calls}"
+
+        # 6. SR-R2-05 (part 2) & SR-R2-06: callback runs OUTSIDE _sync_lock + nested reality-opts diff + dup names
+        lock_states = []
+        syncer = UpstreamSyncer(store, on_nodes_changed=lambda uid, diff: lock_states.append((uid, syncer._sync_lock.locked(), diff)))
+        up_yaml = yaml.safe_dump({
+            "proxies": [
+                {"name": "🇯🇵 JP 01", "type": "vless", "server": "jp.example", "port": 443, "uuid": "u", "reality-opts": {"public-key": "k1", "short-id": "aa"}},
+                {"name": "🇯🇵 JP 01", "type": "vless", "server": "jp.example", "port": 444, "uuid": "u", "reality-opts": {"public-key": "k1", "short-id": "bb"}},
+            ],
+        }, allow_unicode=True)
+
+        class _Resp:
+            status_code = 200
+            text = up_yaml
+            headers = {}
+
+        with patch("app.upstream_sync.requests.get", return_value=_Resp()):
+            syncer.sync_one("u1")
+        assert len(lock_states) == 1 and lock_states[0][1] is False, "on_nodes_changed must run after releasing _sync_lock"
+
+        old_p = [
+            {"name": "🇯🇵 JP 01", "type": "vless", "server": "jp.example", "port": 443, "uuid": "u", "reality-opts": {"public-key": "k1", "short-id": "aa"}},
+            {"name": "🇯🇵 JP 01", "type": "vless", "server": "jp.example", "port": 444, "uuid": "u", "reality-opts": {"public-key": "k1", "short-id": "bb"}},
+        ]
+        new_p = [
+            {"name": "🇯🇵 JP 01", "type": "vless", "server": "jp.example", "port": 443, "uuid": "u", "reality-opts": {"public-key": "k1", "short-id": "cc"}},
+            {"name": "🇯🇵 JP 01", "type": "vless", "server": "jp.example", "port": 444, "uuid": "u", "reality-opts": {"public-key": "k1", "short-id": "dd"}},
+        ]
+        diff = compute_node_diff(old_p, new_p)
+        assert diff["has_changes"] is True and diff["changed_count"] == 2
+        assert "🇯🇵 JP 01" in diff["changed"] and "🇯🇵 JP 01 #2" in diff["changed"]
+
+        # 7. SR-R2-08: auditVersionSel is populated only once (not duplicated inside setPlatform)
+        html = render_web_ui("")
+        assert html.count("getElementById('auditVersionSel')") <= 2  # renderAuditVersions + rollbackAuditVersion only
+
+
 if __name__ == "__main__":
     run_tests()
     test_dynamic_country_auto_grouping_and_removal()
     test_audit_versioning_rollback_permissions_and_outage_guard()
     test_http_server_karing_ua_auth_versions_and_log_redaction()
     test_karing_badge_unicode_length_and_upstream_callback()
+    test_round2_fixes_and_antigfw_hardening()
     print("ALL V2.2.0 EXTENDED TESTS PASSED!")

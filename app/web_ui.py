@@ -666,14 +666,6 @@ function setPlatform(plat, btn) {{
   ACTIVE_PLATFORM = plat;
   document.querySelectorAll('#platformTabs .seg-btn').forEach(b => b.classList.remove('active'));
   if (btn) btn.classList.add('active');
-  const verWrap = (STATE.audit && STATE.audit.versions) || {{ active_version: '', versions: [] }};
-  const verSel = document.getElementById('auditVersionSel');
-  if (verSel) {{
-    const list = verWrap.versions || [];
-    verSel.innerHTML = list.length
-      ? list.map(v => `<option value="${{esc(v.version_id)}}" ${{v.active ? 'selected' : ''}}>${{v.active ? '● ' : ''}}${{esc(v.version_id)}} (${{v.summary?.clean ?? 0}}干净/${{v.summary?.total ?? 0}})</option>`).join('')
-      : '<option value="">尚无历史快照</option>';
-  }}
   renderSubscriptions();
 }}
 
