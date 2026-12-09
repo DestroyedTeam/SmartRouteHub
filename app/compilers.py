@@ -7,6 +7,7 @@ import re
 import yaml
 
 from .config_store import ConfigStore
+from .countries import CORE_COUNTRY_CODES, COUNTRY_BY_CODE, DYNAMIC_COUNTRY_CODES, detect_country_code
 from .rules import (
     DEFAULT_PERSONAL_DIRECT_RULES,
     DEFAULT_PERSONAL_PROCESS_DIRECT_RULES,
@@ -93,9 +94,13 @@ def _uniq(seq: list[str]) -> list[str]:
 
 
 def _decorate_node_name(
-    raw_name: str, audit_entry: dict | None, show_speed: bool, show_badge: bool = True
+    raw_name: str,
+    audit_entry: dict | None,
+    show_speed: bool,
+    show_badge: bool = True,
+    badge_style: str = "emoji",
 ) -> str:
-    """Append live ECS audit badge (✅ / 🔴CN / ⚠️) and optional measured average bandwidth (↓/↑ avg Mbps)."""
+    """Append live ECS audit badge (✅ / 🔴CN / ⚠️ or ASCII [OK]/[CN]/[WARN]) and optional avg bandwidth (↓/↑ Mbps)."""
     if not audit_entry or (not show_badge and not show_speed):
         return raw_name
     st = audit_entry.get("status", "")
@@ -108,12 +113,13 @@ def _decorate_node_name(
             sp_str = f" · {sp:.1f}Mbps"
     if not show_badge:
         return f"{raw_name}{sp_str}"
+    use_ascii = str(badge_style or "emoji").strip().lower() == "ascii"
     if st == "clean":
-        return f"✅ {raw_name}{sp_str}"
+        return f"[OK] {raw_name}{sp_str}" if use_ascii else f"✅ {raw_name}{sp_str}"
     if st == "poisoned":
-        return f"🔴CN {raw_name}{sp_str}"
+        return f"[CN] {raw_name}{sp_str}" if use_ascii else f"🔴CN {raw_name}{sp_str}"
     if st == "abnormal":
-        return f"⚠️ {raw_name}{sp_str}"
+        return f"[WARN] {raw_name}{sp_str}" if use_ascii else f"⚠️ {raw_name}{sp_str}"
     return raw_name
 
 
@@ -124,6 +130,7 @@ def collect_profile_nodes(store: ConfigStore, profile: dict) -> tuple[list[dict]
     audit_nodes = audit_data.get("nodes") or {}
     show_speed = bool(profile.get("show_speed_in_name", True))
     show_badge = bool(profile.get("show_status_badge", True))
+    badge_style = str(profile.get("badge_style", "emoji") or "emoji").strip().lower()
 
     include_upstreams = set(profile.get("include_upstreams") or [])
     include_custom_groups = set(profile.get("include_custom_groups") or ["ur_residential", "custom_residential"])
@@ -151,7 +158,7 @@ def collect_profile_nodes(store: ConfigStore, profile: dict) -> tuple[list[dict]
         seen_raw.add(raw_name)
 
         a_entry = audit_nodes.get(raw_name)
-        disp = _decorate_node_name(raw_name, a_entry, show_speed, show_badge)
+        disp = _decorate_node_name(raw_name, a_entry, show_speed, show_badge, badge_style)
         final_name = disp
         d_idx = 2
         while final_name in seen_display:
@@ -349,10 +356,38 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
     tw = rank_nodes(drop_abnormal([n for n in airport_nodes if REGION_RES["TW"].search(n)]))
     uk = rank_nodes(drop_abnormal([n for n in airport_nodes if REGION_RES["UK"].search(n)] + [n for n in ur_ranked if REGION_RES["UK"].search(n)]))
     kr = rank_nodes(drop_abnormal([n for n in airport_nodes if REGION_RES["KR"].search(n)] + [n for n in ur_ranked if REGION_RES["KR"].search(n)]))
-    other = rank_nodes(drop_abnormal([
-        n for n in airport_nodes
-        if REGION_RES["TR"].search(n) or REGION_RES["AR"].search(n)
-    ]))
+
+    # Dynamic auto-discovery for any non-core country present in synced upstreams (DE, FR, NL, CA, AU, TR, AR, IN, BR, MY, ...)
+    # SR-R2-01: Explicitly skip CORE_COUNTRY_CODES & PK even when their abnormal nodes were filtered by drop_abnormal,
+    # and never build an all-dead 🌍 其他地区 ghost group!
+    core_assigned = set(hk) | set(jp_air) | set(sg_air) | set(us) | set(tw) | set(uk) | set(kr) | set(pk_nodes)
+    dyn_buckets: dict[str, list[str]] = {}
+    unassigned_other: list[str] = []
+    for n in airport_nodes + ur_ranked:
+        if n in core_assigned:
+            continue
+        meta = by_name.get(n, {})
+        raw = meta.get("raw_name", n)
+        gc = (meta.get("audit") or {}).get("google_country", "")
+        code = detect_country_code(raw, gc)
+        if code in CORE_COUNTRY_CODES or code == "PK":
+            continue
+        if code in COUNTRY_BY_CODE and code in DYNAMIC_COUNTRY_CODES:
+            dyn_buckets.setdefault(code, []).append(n)
+        elif not (has_audit and node_status(n) == "abnormal"):
+            unassigned_other.append(n)
+
+    dynamic_countries: list[tuple[str, str, str, list[str]]] = []
+    for code in DYNAMIC_COUNTRY_CODES:
+        cand = dyn_buckets.get(code, [])
+        if has_audit:
+            cand = [n for n in cand if node_status(n) != "abnormal"]
+        members = rank_nodes(cand)
+        if members:
+            cdef = COUNTRY_BY_CODE[code]
+            dynamic_countries.append((code, cdef.group_name, cdef.probe_url, _uniq(members)))
+
+    other = rank_nodes(unassigned_other)
     all_names = rank_nodes(ur_ranked + airport_nodes + pk_nodes)
 
     return {
@@ -373,6 +408,7 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
         "tw": _uniq(tw),
         "uk": uk,
         "kr": kr,
+        "dynamic_countries": dynamic_countries,
         "other": _uniq(other),
         "all": all_names,
     }
@@ -444,7 +480,7 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
         for rtype, val in pr["process_direct"]:
             rules.append(f"{rtype},{val},DIRECT")
         for rtype, val in pr["direct"]:
-            if rtype == "IP-CIDR":
+            if rtype in ("IP-CIDR", "IP-CIDR6"):
                 rules.append(f"{rtype},{val},DIRECT,no-resolve")
             else:
                 rules.append(f"{rtype},{val},DIRECT")
@@ -460,6 +496,10 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
             "(DOMAIN-KEYWORD,youtube)",
             "(DOMAIN-SUFFIX,googlevideo.com)",
             "(DOMAIN-SUFFIX,gstatic.com)",
+            "(DOMAIN-SUFFIX,gvt1.com)",
+            "(DOMAIN-SUFFIX,gvt2.com)",
+            "(DOMAIN-SUFFIX,1e100.net)",
+            "(DOMAIN-SUFFIX,goog)",
             "(DOMAIN-SUFFIX,openai.com)",
             "(DOMAIN-SUFFIX,chatgpt.com)",
             "(DOMAIN-SUFFIX,anthropic.com)",
@@ -469,19 +509,19 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
 
     # Authoritative merged Google/Google-CN/GoogleFCM/YouTube/AI rules MUST precede LAN_AND_CN_DIRECT_RULES & GEOIP,CN
     for rtype, val in get_merged_ai_google_rules(store):
-        if rtype == "IP-CIDR":
+        if rtype in ("IP-CIDR", "IP-CIDR6"):
             rules.append(f"{rtype},{val},{ai_group},no-resolve")
         else:
             rules.append(f"{rtype},{val},{ai_group}")
 
     for rtype, val in GLOBAL_PROXY_RULES:
-        if rtype == "IP-CIDR":
+        if rtype in ("IP-CIDR", "IP-CIDR6"):
             rules.append(f"{rtype},{val},{main_group},no-resolve")
         else:
             rules.append(f"{rtype},{val},{main_group}")
 
     for rtype, val in LAN_AND_CN_DIRECT_RULES:
-        if rtype == "IP-CIDR":
+        if rtype in ("IP-CIDR", "IP-CIDR6"):
             rules.append(f"{rtype},{val},DIRECT,no-resolve")
         else:
             rules.append(f"{rtype},{val},DIRECT")
@@ -572,6 +612,10 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
         sub_groups.append(url_test(G_UK, cls["uk"]))
     if cls["kr"]:
         sub_groups.append(url_test(G_KR, cls["kr"]))
+    dyn_group_names = []
+    for _code, gname, probe_url, members in cls.get("dynamic_countries", []):
+        sub_groups.append(url_test(gname, members, url=probe_url))
+        dyn_group_names.append(gname)
     if cls["other"]:
         sub_groups.append(url_test(G_OTHER, cls["other"]))
     if cls["pk"]:
@@ -629,7 +673,7 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
     main_choices = _uniq(
         pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_REG_AUTO, G_UR, G_SG_DED, G_JP_DED, G_US_INFI])
         + cls["ur"]
-        + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR, G_OTHER, G_PK, G_ALL])
+        + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR] + dyn_group_names + [G_OTHER, G_PK, G_ALL])
         + ["DIRECT"]
     )
 
@@ -678,6 +722,17 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
         "unified-delay": True,
         "tcp-concurrent": True,
         "find-process-mode": "strict",
+        "sniffer": {
+            "enable": True,
+            "parse-pure-ip": True,
+            "override-destination": True,
+            "sniff": {
+                "HTTP": {"ports": [80, "8080-8880"], "override-destination": True},
+                "TLS": {"ports": [443, 8443]},
+                "QUIC": {"ports": [443, 8443]},
+            },
+            "skip-domain": ["Mijia Cloud", "+.push.apple.com"],
+        },
         "dns": {
             "enable": True,
             "ipv6": False,
@@ -780,22 +835,22 @@ def compile_shadowrocket_ruleset(profile: dict, category: str, store: ConfigStor
     if category == "personal-direct":
         if pr:
             for rtype, val in pr["direct"]:
-                lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+                lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "direct":
         if pr:
             for rtype, val in pr["direct"]:
-                lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+                lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
         for rtype, val in LAN_AND_CN_DIRECT_RULES:
-            lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "ai-google":
         for rtype, val in get_merged_ai_google_rules(store):
-            lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "proxy":
         if pr:
             for rtype, val in pr["proxy"]:
                 lines.append(f"{rtype},{val}")
         for rtype, val in GLOBAL_PROXY_RULES:
-            lines.append(f"{rtype},{val},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val}")
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "reject":
         if pr:
             for rtype, val in pr["reject"]:
@@ -871,6 +926,17 @@ def compile_shadowrocket_conf(
         SR_KR,
         SR_ALL,
     ])
+    # Discover any non-core countries present in this profile's synced nodes so Shadowrocket auto-exposes them
+    sr_nodes, _ = collect_profile_nodes(store, profile)
+    sr_audit = store.read_node_audit()
+    sr_cls = classify_nodes(sr_nodes, sr_audit)
+    sr_dyn_defs = [
+        (COUNTRY_BY_CODE[code].group_name, COUNTRY_BY_CODE[code].sr_regex, COUNTRY_BY_CODE[code].probe_url)
+        for code, _gname, _url, _members in sr_cls.get("dynamic_countries", [])
+        if code in COUNTRY_BY_CODE
+    ]
+    sr_dyn_names = [gname for gname, _rx, _url in sr_dyn_defs]
+
     # Plan B: Home-selected node (PROXY) is the default for general overseas traffic so tapping any node on Home works immediately,
     # while 🤖 AI-GOOGLE stays independently pinned to a single clean node (🇺🇸 美国 · 粘性固定 -> [AnyTLS]🇺🇸 US 01ᴬ).
     sr_main_members = _uniq([
@@ -890,6 +956,7 @@ def compile_shadowrocket_conf(
         SR_TW,
         SR_UK,
         SR_KR,
+        *sr_dyn_names,
         SR_ALL,
     ])
     sr_relay_members = _uniq([
@@ -910,8 +977,16 @@ def compile_shadowrocket_conf(
             skip_proxy += f", {d}, *.{d}"
 
     audit_data = store.read_node_audit()
-    use_dynamic_tags = bool(audit_data.get("nodes")) and bool(profile.get("show_speed_in_name", True))
-    if use_dynamic_tags:
+    # SR-F02 / SR-R2-02: Gate dynamic regex on show_status_badge & match emoji vs ASCII badge_style!
+    use_dynamic_tags = bool(audit_data.get("nodes")) and bool(profile.get("show_status_badge", True))
+    use_ascii_badge = str(profile.get("badge_style", "emoji") or "emoji").strip().lower() == "ascii"
+    if use_dynamic_tags and use_ascii_badge:
+        re_us_clean = r"^\[OK\](?!.*UR-).*(US|美国)"
+        re_jp_clean = r"^\[OK\](?!.*UR-).*(JP|日本)"
+        re_sg_clean = r"^\[OK\](?!.*UR-).*(SG|新加坡)"
+        re_us_infi = r"^\[OK\].*\[AnyTLS\].*US"
+        re_alive_guard = r"^(?!\[WARN\])(?!.*(剩余|到期|INFI|無法|官網))"
+    elif use_dynamic_tags:
         # Zero-maintenance dynamic regex: matches ECS 8h-verified clean nodes tagged with leading ✅ automatically!
         re_us_clean = r"^✅(?!.*UR-).*(US|美国)"
         re_jp_clean = r"^✅(?!.*UR-).*(JP|日本)"
@@ -965,6 +1040,10 @@ def compile_shadowrocket_conf(
         f"{SR_TW} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*(台湾|TW)",
         f"{SR_UK} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*(英国|伦敦|UK)",
         f"{SR_KR} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*(韩国|首尔|KR)",
+        *[
+            f"{gname} = url-test, url={probe_url}, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*{sr_rx}"
+            for gname, sr_rx, probe_url in sr_dyn_defs
+        ],
         f"{SR_ALL} = select, policy-regex-filter=^(?!.*(剩余|到期|INFI\\.pw|無法|官網)).*$",
         "",
         "[Rule]",
@@ -976,6 +1055,10 @@ def compile_shadowrocket_conf(
             "(DOMAIN-KEYWORD,youtube)",
             "(DOMAIN-SUFFIX,googlevideo.com)",
             "(DOMAIN-SUFFIX,gstatic.com)",
+            "(DOMAIN-SUFFIX,gvt1.com)",
+            "(DOMAIN-SUFFIX,gvt2.com)",
+            "(DOMAIN-SUFFIX,1e100.net)",
+            "(DOMAIN-SUFFIX,goog)",
             "(DOMAIN-SUFFIX,openai.com)",
             "(DOMAIN-SUFFIX,chatgpt.com)",
             "(DOMAIN-SUFFIX,anthropic.com)",
@@ -997,17 +1080,17 @@ def compile_shadowrocket_conf(
     else:
         if pr:
             for rtype, val in pr["direct"]:
-                lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+                lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
             for rtype, val in pr["proxy"]:
                 lines.append(f"{rtype},{val},{SR_MAIN}")
             for rtype, val in pr["reject"]:
                 lines.append(f"{rtype},{val},REJECT")
         for rtype, val in get_merged_ai_google_rules(store):
-            lines.append(f"{rtype},{val},{SR_AI},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{SR_AI}")
+            lines.append(f"{rtype},{val},{SR_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_AI}")
         for rtype, val in GLOBAL_PROXY_RULES:
-            lines.append(f"{rtype},{val},{SR_MAIN},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{SR_MAIN}")
+            lines.append(f"{rtype},{val},{SR_MAIN},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_MAIN}")
         for rtype, val in LAN_AND_CN_DIRECT_RULES:
-            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
 
     lines.extend([
         "GEOIP,CN,DIRECT",
@@ -1205,7 +1288,7 @@ def _rules_to_singbox_route(rule_tuples: list[tuple[str, str]], outbound: str) -
             suffixes.append(val)
         elif rtype == "DOMAIN-KEYWORD":
             keywords.append(val)
-        elif rtype == "IP-CIDR":
+        elif rtype in ("IP-CIDR", "IP-CIDR6"):
             cidrs.append(val)
     out = []
     if domains or suffixes or keywords:
@@ -1315,6 +1398,10 @@ def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = Fa
         (G_TW, flt(cls["tw"]), "https://www.gstatic.com/generate_204"),
         (G_UK, flt(cls["uk"]), "https://www.gstatic.com/generate_204"),
         (G_KR, flt(cls["kr"]), "https://www.gstatic.com/generate_204"),
+        *[
+            (gname, flt(members), probe_url)
+            for _code, gname, probe_url, members in cls.get("dynamic_countries", [])
+        ],
         (G_OTHER, flt(cls["other"]), "https://www.gstatic.com/generate_204"),
         (G_PK, flt(cls["pk"]), "https://www.cloudflare.com/cdn-cgi/trace"),
     ]:
@@ -1325,11 +1412,12 @@ def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = Fa
     sub_groups.append(sb_select(G_ALL, all_valid or ["DIRECT"]))
     sub_names = {g["tag"] for g in sub_groups}
     pick = lambda lst: [x for x in lst if x in sub_names]
+    sb_dyn_names = [gname for _code, gname, _url, _m in cls.get("dynamic_countries", [])]
 
     main_choices = _uniq(
         pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_REG_AUTO, G_UR, G_SG_DED, G_JP_DED, G_US_INFI])
         + flt(cls["ur"])
-        + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR, G_OTHER, G_PK, G_ALL])
+        + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR] + sb_dyn_names + [G_OTHER, G_PK, G_ALL])
         + ["DIRECT"]
     )
     valid_ai_targets = sub_names | set(flt(cls["ur"])) | {G_MAIN}
@@ -1366,7 +1454,7 @@ def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = Fa
             "network": "udp",
             "port": [443],
             "domain_keyword": ["google", "youtube"],
-            "domain_suffix": ["googlevideo.com", "gstatic.com", "openai.com", "chatgpt.com", "anthropic.com", "claude.ai"],
+            "domain_suffix": ["googlevideo.com", "gstatic.com", "gvt1.com", "gvt2.com", "1e100.net", "goog", "openai.com", "chatgpt.com", "anthropic.com", "claude.ai"],
             "action": "reject",
         })
     pr = get_personal_rules(store) if profile.get("include_personal_rules", False) else None
@@ -1601,10 +1689,16 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
     for gname, members in ((G_HK, hk_list), (G_JP, jp_list), (G_SG, sg_list), (G_US, us_list), (G_TW, tw_list), (G_UK, uk_list), (G_KR, kr_list)):
         if members:
             add_sub(gname, f"{gname} = url-test, {', '.join(members)}, url=https://www.gstatic.com/generate_204, interval=300, tolerance=80")
+    sf_dyn_names = []
+    for _code, gname, probe_url, raw_members in cls.get("dynamic_countries", []):
+        m_flt = flt(raw_members)
+        if m_flt:
+            add_sub(gname, f"{gname} = url-test, {', '.join(m_flt)}, url={probe_url}, interval=300, tolerance=80")
+            sf_dyn_names.append(gname)
     add_sub(G_ALL, f"{G_ALL} = select, {', '.join(all_list)}")
 
     pick = lambda names: [x for x in names if x in sub_names]
-    main_choices = _uniq(pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_REG_AUTO, G_UR]) + ur_list + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR, G_ALL]) + ["DIRECT"])
+    main_choices = _uniq(pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_REG_AUTO, G_UR]) + ur_list + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR] + sf_dyn_names + [G_ALL]) + ["DIRECT"])
     valid_ai = sub_names | set(ur_list) | {G_MAIN}
     ai_first = _resolve_ai_first_choice(profile, cls, valid_ai, G_MAIN)
     ai_choices = _uniq(ai_first + pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_UR]) + ur_list + [G_MAIN] + pick([G_US, G_JP, G_SG, G_UK, G_KR, G_ALL]))
@@ -1653,18 +1747,18 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
 
     if pr:
         for rtype, val in pr["direct"]:
-            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
         for rtype, val in pr["proxy"]:
             lines.append(f"{rtype},{val},{G_MAIN}")
         for rtype, val in pr["reject"]:
             lines.append(f"{rtype},{val},REJECT")
 
     for rtype, val in get_merged_ai_google_rules(store):
-        lines.append(f"{rtype},{val},{G_AI},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{G_AI}")
+        lines.append(f"{rtype},{val},{G_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_AI}")
     for rtype, val in GLOBAL_PROXY_RULES:
-        lines.append(f"{rtype},{val},{G_MAIN},no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},{G_MAIN}")
+        lines.append(f"{rtype},{val},{G_MAIN},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_MAIN}")
     for rtype, val in LAN_AND_CN_DIRECT_RULES:
-        lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype == "IP-CIDR" else f"{rtype},{val},DIRECT")
+        lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
 
     lines.extend([
         "GEOIP,CN,DIRECT",

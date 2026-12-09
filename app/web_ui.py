@@ -331,7 +331,7 @@ def render_web_ui(base_path: str) -> str:
       <div class="brand">
         <div class="brand-mark">SR</div>
         <div>
-          <h1>SmartRoute Hub <span class="pill ok">v2.0 自动防送中引擎</span></h1>
+          <h1>SmartRoute Hub <span class="pill ok">v2.2.0 智能桥接与版本快照引擎</span></h1>
           <div class="brand-sub" id="baseInfo">加载中...</div>
         </div>
       </div>
@@ -412,6 +412,9 @@ def render_web_ui(base_path: str) -> str:
           <div class="card-desc" id="auditMetaDesc">按「纯净防送中 → 低风控 → 实测下载带宽 → 延迟」综合排序；粘性主节点自动防抖锁定</div>
         </div>
         <div class="row">
+          <span class="muted">快照版本:</span>
+          <select id="auditVersionSel" style="width:auto;padding:5px 8px;font-size:12px;"></select>
+          <button class="sec sm" onclick="rollbackAuditVersion()">⏪ 切换快照</button>
           <span class="muted">自动巡检周期:</span>
           <select id="auditIntervalSel" style="width:auto;padding:5px 8px;font-size:12px;" onchange="setAuditInterval(this.value)">
             <option value="4">每 4 小时</option>
@@ -752,6 +755,14 @@ function render() {{
     tabsEl.appendChild(b);
   }}
 
+  const verWrap = (STATE.audit && STATE.audit.versions) || {{ active_version: '', versions: [] }};
+  const verSel = document.getElementById('auditVersionSel');
+  if (verSel) {{
+    const list = verWrap.versions || [];
+    verSel.innerHTML = list.length
+      ? list.map(v => `<option value="${{esc(v.version_id)}}" ${{v.active ? 'selected' : ''}}>${{v.active ? '● ' : ''}}${{esc(v.version_id)}} (${{v.summary?.clean ?? 0}}干净/${{v.summary?.total ?? 0}})</option>`).join('')
+      : '<option value="">尚无历史快照</option>';
+  }}
   renderSubscriptions();
   renderAuditTable();
   renderCustomAndUpstreams();
@@ -781,7 +792,7 @@ function renderSubscriptions() {{
   document.getElementById('profileMeta').innerHTML = `
     <span class="pill ${{prof.include_personal_rules ? 'ok' : 'neutral'}}">${{prof.include_personal_rules ? '含个人直连与 Colab 隧道' : '纯净共享版（0 隐私泄露）'}}</span>
     <span class="pill ${{hasUr ? 'ok' : 'warn'}}">${{hasUr ? '已启用 UR 家宽' : '未启用 UR 家宽'}}</span>
-    <span class="pill ${{showSpeed ? 'ok' : 'neutral'}}">${{showSpeed ? '节点名含 ✅/🔴 与 Mbps 测速' : '仅显示原始节点名'}}</span>
+    <span class="pill ${{showSpeed ? 'ok' : 'neutral'}}">${{showSpeed ? '节点名含 ✅/🔴 与 Mbps 测速' : '已关闭速率后缀（保留 ✅/🔴CN/⚠️ 状态标记）'}}</span>
     <div class="row" style="gap:6px;">
       <span class="muted">AI/Google 粘性出口:</span>
       <select style="width:auto;padding:4px 8px;font-size:12px;" onchange="setAiDefault('${{prof.id}}', this.value)">
@@ -804,7 +815,7 @@ function renderSubscriptions() {{
   const allCards = [
     {{ plat: ['ios','android','desktop'], tag: '自动适配', title: '⚡ 万能自动识别订阅', desc: '按客户端 UA 自动输出 Clash / Shadowrocket / Surfboard / Hiddify / Sing-box', url: `${{baseUrl}}/sub/${{tok}}` }},
     {{ plat: ['desktop','android'], tag: 'macOS / Win / Android', title: '🖥️ Clash Party / Verge / Mihomo / FlClash', desc: '完整 Mihomo YAML：无死锁 DoH + 动态干净粘性 fallback + 实测带宽标签', url: `${{baseUrl}}/sub/${{tok}}/clash.yaml` }},
-    {{ plat: ['ios','android','desktop'], tag: '全平台推荐', title: '📱 Karing（iOS / Android / 桌面）', desc: '全兼容 AnyTLS + Hysteria2 + UR 家宽链式代理 + 统一规则集', url: `${{baseUrl}}/sub/${{tok}}/karing.yaml` }},
+    {{ plat: ['ios','android','desktop'], tag: '全平台推荐', title: '📱 Karing（iOS / Android / 桌面）', desc: '默认含 ✅/🔴 与 Mbps 测速，全兼容 AnyTLS + Hysteria2 + UR 家宽（可选 ?stable=1 或 ?badge_style=ascii）', url: `${{baseUrl}}/sub/${{tok}}/karing.yaml` }},
     {{ plat: ['ios'], tag: 'iOS 小火箭 · 节点', title: '🚀 Shadowrocket 聚合订阅', desc: '自动打标 ✅ 干净节点与 Mbps 带宽，刷新订阅即同步最新干净池', url: `${{baseUrl}}/sub/${{tok}}/shadowrocket.yaml` }},
     {{ plat: ['ios'], tag: 'iOS 小火箭 · 规则', title: '⚙️ Shadowrocket 远程配置 (.conf)', desc: '方案 B（首页 PROXY + AI 自动粘性美国 ^✅ 动态正则，一次导入免维护）', url: `${{baseUrl}}/sub/${{tok}}/shadowrocket.conf?rulesets=1` }},
     {{ plat: ['android'], tag: 'Android Surfboard', title: '🏄 Surfboard 托管配置 (.conf)', desc: '自带 6h #!MANAGED-CONFIG 自动更新 + 粘性 fallback + 防送中规则', url: `${{baseUrl}}/sub/${{tok}}/surfboard.conf` }},
@@ -958,6 +969,7 @@ function renderCustomAndUpstreams() {{
         <div>
           <strong>${{esc(u.name)}}</strong>
           <span class="pill ${{stCls}}">${{esc(u.last_status)}} · ${{u.proxy_count}} 节点</span>
+          ${{(u.consecutive_failures || 0) > 0 ? `<span class="pill err">连续失败 ${{u.consecutive_failures}} 次（已保底上次缓存）</span>` : ''}}
         </div>
         <div class="row">
           <button class="sec sm" onclick="syncOne('${{u.id}}')">同步</button>
@@ -965,7 +977,7 @@ function renderCustomAndUpstreams() {{
         </div>
       </div>
       <div class="muted" style="margin-top:5px;">
-        最近更新: ${{fmtTime(u.updated_at)}}${{ui.total ? ` · 流量: ${{fmtBytes(used)}} / ${{fmtBytes(ui.total)}}` : ''}}
+        最近更新: ${{fmtTime(u.updated_at)}}${{ui.total ? ` · 流量: ${{fmtBytes(used)}} / ${{fmtBytes(ui.total)}}` : ''}}${{u.last_diff && u.last_diff.has_changes ? ` · 最近变更: +${{u.last_diff.added_count||0}} / -${{u.last_diff.removed_count||0}} / ~${{u.last_diff.changed_count||0}}` : ''}}
       </div>
       ${{u.last_error ? `<div class="muted" style="color:var(--err-text);margin-top:4px;">错误: ${{esc(u.last_error)}}</div>` : ''}}
     `;
@@ -1093,13 +1105,38 @@ function openNodeDetail(name) {{
   document.getElementById('nodeModal').style.display = 'flex';
 }}
 
-function showQr(title, sub, url) {{
+async function rollbackAuditVersion() {{
+  const sel = document.getElementById('auditVersionSel');
+  const vid = sel ? sel.value : '';
+  if (!vid) return;
+  try {{
+    const r = await api('/api/audit/rollback', {{ method: 'POST', body: JSON.stringify({{ version_id: vid }}) }});
+    if (r.ok) {{ toast('已原子切换到快照 ' + vid); await loadState(); }}
+    else toast(r.error || '切换失败');
+  }} catch (e) {{ toast(e.message); }}
+}}
+
+let _lastQrBlobUrl = null;
+async function showQr(title, sub, url) {{
   document.getElementById('qrTitle').textContent = title;
   document.getElementById('qrSub').textContent = sub;
   document.getElementById('qrUrlText').textContent = url;
-  const imgUrl = `${{BASE}}/api/qr.svg?token=${{encodeURIComponent(getToken())}}&text=${{encodeURIComponent(url)}}`;
-  document.getElementById('qrBox').innerHTML = `<img class="qr-img" src="${{imgUrl}}" alt="QR Code" />`;
+  const box = document.getElementById('qrBox');
+  box.innerHTML = '<div class="muted" style="padding:40px 0;">生成二维码中...</div>';
   document.getElementById('qrModal').style.display = 'flex';
+  try {{
+    // SR-F04: Pass admin token via X-Admin-Token header instead of query string
+    const resp = await fetch(`${{BASE}}/api/qr.svg?text=${{encodeURIComponent(url)}}`, {{
+      headers: {{ 'X-Admin-Token': getToken() }}
+    }});
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const svgText = await resp.text();
+    if (_lastQrBlobUrl) URL.revokeObjectURL(_lastQrBlobUrl);
+    _lastQrBlobUrl = URL.createObjectURL(new Blob([svgText], {{ type: 'image/svg+xml' }}));
+    box.innerHTML = `<img class="qr-img" src="${{_lastQrBlobUrl}}" alt="QR Code" />`;
+  }} catch (e) {{
+    box.innerHTML = `<div class="muted" style="color:var(--err-text);">二维码加载失败: ${{esc(e.message)}}</div>`;
+  }}
 }}
 
 loadState();

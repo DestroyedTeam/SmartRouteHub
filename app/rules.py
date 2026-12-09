@@ -216,15 +216,31 @@ AI_GOOGLE_RULES = [
     ("DOMAIN-SUFFIX", "huggingface.co"),
     # OpenCode / OpenCode Zen (海外受限模型如 Muse Ember 1.1 / Tinsel Alpha 必须走干净海外出口)
     ("DOMAIN-SUFFIX", "opencode.ai"),
-    # --- Google Core + DNS + Cronet + GoogleFCM IP-CIDRs (no-resolve) ---
+    # --- Google Core + Google-CN (203.208.32.0/19) + AS15169 + DNS + Cronet + GoogleFCM IP-CIDRs (no-resolve) ---
+    # Strictly precedes GEOIP,CN,DIRECT so cached/hardcoded GMS/Cronet IP connections NEVER leak direct to China!
     ("IP-CIDR", "1.1.1.1/32"),
     ("IP-CIDR", "8.8.8.8/32"),
     ("IP-CIDR", "8.8.4.4/32"),
+    ("IP-CIDR", "64.233.160.0/19"),
     ("IP-CIDR", "74.125.0.0/16"),
-    ("IP-CIDR", "173.194.0.0/16"),
+    ("IP-CIDR", "108.177.0.0/17"),
+    ("IP-CIDR", "142.250.0.0/15"),
     ("IP-CIDR", "172.110.32.0/21"),
+    ("IP-CIDR", "172.217.0.0/16"),
+    ("IP-CIDR", "172.253.0.0/16"),
+    ("IP-CIDR", "173.194.0.0/16"),
+    ("IP-CIDR", "203.208.32.0/19"),
+    ("IP-CIDR", "209.85.128.0/17"),
+    ("IP-CIDR", "216.58.192.0/19"),
     ("IP-CIDR", "216.73.80.0/20"),
-    # GoogleFCM push /32 endpoints
+    ("IP-CIDR", "216.239.32.0/19"),
+    # Google AS15169 IPv6 core blocks (prevents dual-stack IPv6 leak on mobile)
+    ("IP-CIDR6", "2404:6800::/32"),
+    ("IP-CIDR6", "2607:f8b0::/32"),
+    ("IP-CIDR6", "2800:3f0::/32"),
+    ("IP-CIDR6", "2a00:1450::/32"),
+    ("IP-CIDR6", "2c0f:fb50::/32"),
+    # GoogleFCM push /32 endpoints (kept for explicitness; supernet-compacted by prune_and_merge_rules)
     ("IP-CIDR", "64.233.177.188/32"),
     ("IP-CIDR", "64.233.186.188/32"),
     ("IP-CIDR", "64.233.187.188/32"),
@@ -580,6 +596,7 @@ def prune_and_merge_rules(rule_tuples: list[tuple[str, str]]) -> list[tuple[str,
     raw_domains: set[str] = set()
     raw_keywords: set[str] = set()
     raw_cidrs: list[ipaddress.IPv4Network] = []
+    raw_cidrs6: list[ipaddress.IPv6Network] = []
 
     for rtype, val in rule_tuples:
         rt = str(rtype).strip().upper()
@@ -609,6 +626,14 @@ def prune_and_merge_rules(rule_tuples: list[tuple[str, str]]) -> list[tuple[str,
                     raw_cidrs.append(net)
             except ValueError:
                 continue
+        elif rt == "IP-CIDR6":
+            cidr_str = v.split(",")[0].strip()
+            try:
+                net6 = ipaddress.ip_network(cidr_str, strict=False)
+                if isinstance(net6, ipaddress.IPv6Network):
+                    raw_cidrs6.append(net6)
+            except ValueError:
+                continue
 
     # 1. Parent-suffix pruning: process shortest (fewest labels) suffixes first
     kept_suffixes: set[str] = set()
@@ -622,11 +647,16 @@ def prune_and_merge_rules(rule_tuples: list[tuple[str, str]]) -> list[tuple[str,
     # 3. Keywords: deduplicate & sort
     kept_keywords = sorted(raw_keywords)
 
-    # 4. IPv4 CIDRs: collapse overlapping/adjacent networks? Preserve exact supernet subsumption without merging unrelated IPs
+    # 4. IPv4 & IPv6 CIDRs: preserve exact supernet subsumption without merging unrelated IPs
     kept_cidrs: list[ipaddress.IPv4Network] = []
     for net in sorted(set(raw_cidrs), key=lambda n: (n.prefixlen, int(n.network_address))):
         if not any(net.subnet_of(parent) for parent in kept_cidrs):
             kept_cidrs.append(net)
+
+    kept_cidrs6: list[ipaddress.IPv6Network] = []
+    for net6 in sorted(set(raw_cidrs6), key=lambda n: (n.prefixlen, int(n.network_address))):
+        if not any(net6.subnet_of(parent) for parent in kept_cidrs6):
+            kept_cidrs6.append(net6)
 
     out: list[tuple[str, str]] = []
     for d in kept_domains:
@@ -637,4 +667,6 @@ def prune_and_merge_rules(rule_tuples: list[tuple[str, str]]) -> list[tuple[str,
         out.append(("DOMAIN-KEYWORD", kw))
     for net in sorted(kept_cidrs, key=lambda n: (int(n.network_address), n.prefixlen)):
         out.append(("IP-CIDR", str(net)))
+    for net6 in sorted(kept_cidrs6, key=lambda n: (int(n.network_address), n.prefixlen)):
+        out.append(("IP-CIDR6", str(net6)))
     return out

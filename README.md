@@ -10,6 +10,11 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
 
 ## Core Capabilities
 
+- **Resilient Upstream ↔ Client Bridge Engine (`app/upstream_sync.py`, `app/countries.py`, `app/config_store.py`)**
+  - **Node-Only Extraction**: Discards all arbitrary upstream rules, proxy groups, and DNS blocks; extracts strictly proxy nodes + traffic userinfo and compiles them through SmartRoute Hub's unified anti-poisoning rule engine.
+  - **Stale-Safe Upstream Fault Isolation**: If an upstream breaks, times out, or returns 0 valid nodes, the last known-good node cache (plus 3-version history) is preserved intact with failure counters in the console.
+  - **Diff-Triggered Full Audit & Immutable Multi-Version Snapshots**: Every upstream change (`+added / -removed / ~changed / new_countries`) automatically queues a background full-fleet audit while clients immediately read the committed active snapshot (`v1..v5` retained on disk with one-click rollback and an Outage Promotion Guard that blocks promoting 0-reachable runs).
+  - **Dynamic 35+ Country Auto-Grouping**: Automatically creates per-country `url-test` groups across Clash, Shadowrocket, Sing-box, and Surfboard whenever upstreams add new countries (e.g. Germany, Netherlands, Canada, Turkey, Argentina), and drops empty groups cleanly with zero dangling references.
 - **Automated 8-Hour Full-Fleet Node Auditor (`app/node_auditor.py`)**
   - Spins up an isolated ephemeral `mihomo` listener pool to audit every node independently.
   - **Authoritative Google GeoIP Check**: Queries `policies.google.com/terms?hl=en` (`Country version`) with retries to separate **Clean (`✅`)**, **China-Poisoned (`🔴CN`)**, and **Abnormal (`⚠️`)** nodes.
@@ -20,7 +25,7 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
   | Client / Platform | Endpoint | Highlights |
   |---|---|---|
   | **Clash Party / Verge / Mihomo / FlClash** | `/sub/<token>/clash.yaml` | DNS deadlock-free DoH (`proxy-server-nameserver` + `respect-rules`), scoped QUIC block, sticky `fallback` groups, `profile-update-interval: 6` |
-  | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Keeps `✅ / 🔴CN / ⚠️` badges while omitting volatile `· XXMbps` by default (`?speed_tag=1` optional) so 6h reloads never break custom groups |
+  | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Full `✅ / 🔴CN / ⚠️` badges + `· XXMbps` bandwidth by default; optional `?stable=1` / `?speed_tag=0` (static names) or `?badge_style=ascii` (`[OK]/[CN]/[WARN]`) |
   | **Shadowrocket (iOS)** | `/sub/<token>/shadowrocket.yaml` + `/shadowrocket.conf` | Plan B (`🚀 节点选择` follows home `PROXY`), dynamic `^✅` zero-maintenance regex groups, remote `RULE-SET` endpoints |
   | **Sing-box 1.12+ (SFI / SFA) & Hiddify** | `/sub/<token>/singbox.json` | Concrete-leaf residential `detour` (Hiddify-safe), native `geoip-cn.srs`, `urltest` sticky groups (`tolerance: 500`, `interrupt_exist_connections: false`) |
   | **Surfboard (Android)** | `/sub/<token>/surfboard.conf` | Managed config (`#!MANAGED-CONFIG interval=21600`), auto-skips unsupported protocols |
