@@ -1,0 +1,113 @@
+# SmartRoute Hub
+
+[![CI](https://github.com/DestroyedTeam/SmartRouteHub/actions/workflows/ci.yml/badge.svg)](https://github.com/DestroyedTeam/SmartRouteHub/actions/workflows/ci.yml)
+[![Release & Deploy](https://github.com/DestroyedTeam/SmartRouteHub/actions/workflows/release-deploy.yml/badge.svg)](https://github.com/DestroyedTeam/SmartRouteHub/actions/workflows/release-deploy.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Self-hosted multi-client proxy subscription compiler, automated Google GeoIP anti-poisoning auditor, multi-tier throughput benchmarker, and zero-CDN operations console.
+
+---
+
+## Core Capabilities
+
+- **Automated 8-Hour Full-Fleet Node Auditor (`app/node_auditor.py`)**
+  - Spins up an isolated ephemeral `mihomo` listener pool to audit every node independently.
+  - **Authoritative Google GeoIP Check**: Queries `policies.google.com/terms?hl=en` (`Country version`) with retries to separate **Clean (`✅`)**, **China-Poisoned (`🔴CN`)**, and **Abnormal (`⚠️`)** nodes.
+  - **Top-12 Global Service Unlock Matrix**: Parallel per-node checks for **Google, Gemini, AI Studio, ChatGPT, Claude, OpenCode, YouTube, Netflix, Disney+, GitHub, X/Twitter, and Perplexity**.
+  - **100% Coverage Multi-Tier Cloudflare Benchmark**: Measures 3-sample RTT + jitter, 100KB / 1MB / 5MB weighted download, and 512KB upload with retries on every node, displaying down/up average bandwidth.
+  - **Sticky Single-Country Fallback + Hysteresis Pinning**: Pins the #1 clean node per country (`🇺🇸 / 🇯🇵 / 🇸🇬`) with a composite-score hysteresis margin so AI/Google sessions stay on a single stable exit IP and only fail over if the primary dies.
+- **Full-Ecosystem Multi-Client Compilers (`app/compilers.py`)**
+  | Client / Platform | Endpoint | Highlights |
+  |---|---|---|
+  | **Clash Party / Verge / Mihomo / FlClash** | `/sub/<token>/clash.yaml` | DNS deadlock-free DoH (`proxy-server-nameserver` + `respect-rules`), scoped QUIC block, sticky `fallback` groups, `profile-update-interval: 6` |
+  | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Keeps `✅ / 🔴CN / ⚠️` badges while omitting volatile `· XXMbps` by default (`?speed_tag=1` optional) so 6h reloads never break custom groups |
+  | **Shadowrocket (iOS)** | `/sub/<token>/shadowrocket.yaml` + `/shadowrocket.conf` | Plan B (`🚀 节点选择` follows home `PROXY`), dynamic `^✅` zero-maintenance regex groups, remote `RULE-SET` endpoints |
+  | **Sing-box 1.12+ (SFI / SFA) & Hiddify** | `/sub/<token>/singbox.json` | Concrete-leaf residential `detour` (Hiddify-safe), native `geoip-cn.srs`, `urltest` sticky groups (`tolerance: 500`, `interrupt_exist_connections: false`) |
+  | **Surfboard (Android)** | `/sub/<token>/surfboard.conf` | Managed config (`#!MANAGED-CONFIG interval=21600`), auto-skips unsupported protocols |
+  | **V2BOX / Universal Base64 URI** | `/sub/<token>/uri.txt` | Full protocol URI list (`?no_anytls=1` supported) |
+- **Strict Multi-Profile Isolation**
+  - Operator-only domains/IPs live in an external private runtime overlay (`<SR_DATA_DIR>/personal-rules.yaml`), never hardcoded in public source.
+  - Shared profiles (`include_personal_rules: false`, e.g., `friends`) are verified in CI to contain **zero** operator domains or IPs.
+- **Zero-CDN 3-Mode Web Console (`app/web_ui.py`)**
+  - System / Light / Dark themes, live audit progress bar, clickable per-node detail modal (multi-tier speed + Top-12 unlock grid), custom residential node manager, and instant SVG QR codes.
+
+---
+
+## Architecture
+
+```text
+Upstream Subscriptions + Custom Residential Nodes
+                     │
+                     ▼
+     ┌───────────────────────────────┐
+     │  SmartRoute Hub (ECS Server)  │
+     │  • 8h Ephemeral Mihomo Auditor│  ◄── Private Runtime Overlay
+     │  • Top-12 Unlock + CF Speed   │      /opt/smartroute-hub/data/
+     │  • Upstream Ruleset Pruner    │      (hub-config.yaml + personal-rules.yaml)
+     │  • Multi-Client Compilers     │
+     └───────────────┬───────────────┘
+                     │  HTTPS (6h auto-sync)
+     ┌───────────────┼───────────────┬────────────────┐
+     ▼               ▼               ▼                ▼
+Mac Clash Party  iOS Shadowrocket  iOS/Android     iOS/Android
+  (clash.yaml)    (.yaml + .conf)  Karing/Hiddify  Surfboard/V2BOX
+```
+
+---
+
+## Quick Start (Self-Hosting)
+
+```bash
+git clone https://github.com/DestroyedTeam/SmartRouteHub.git
+cd SmartRouteHub
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+# Optional: add private operator rules outside Git
+mkdir -p ./data
+cp deploy/personal-rules.example.yaml ./data/personal-rules.yaml
+
+# Run locally
+SR_DATA_DIR=./data SR_HOST=127.0.0.1 SR_PORT=18890 python3 -m app.server
+```
+
+For production systemd setup, see [`deploy/smartroute-hub.service.example`](deploy/smartroute-hub.service.example).
+
+---
+
+## Security & Public-Key Encrypted Vault (`vault/`)
+
+This public repository contains **zero plaintext credentials, real subscription URLs, server IPs, or personal rules**.
+
+- Public key & encrypted snapshots live transparently in [`vault/`](vault/README.md) using **`age` v1.4+** (post-quantum `ML-KEM-768 + X25519` + ChaCha20-Poly1305).
+- Private keys (`age.key`) and decrypted configs stay strictly outside Git:
+  - Local workstation: `~/.config/smartroute-hub/vault/age.key` (`0600`) & `~/.config/smartroute-hub/plaintext/` (`0600`)
+  - Production ECS: `/etc/smartroute-hub/age.key` (`0600`) & `/opt/smartroute-hub/data/` (`0700`)
+- Helper CLI: [`scripts/vault.sh`](scripts/vault.sh) (`keygen`, `encrypt`, `decrypt`, `verify`).
+
+---
+
+## CI/CD & Automated Release Deployment
+
+| Workflow | Trigger | Actions |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | Push / PR to `main` | Python compile check, self-contained compiler & isolation unit suite, `scripts/check_leaks.py` + Gitleaks scan, real `mihomo -t` config validation |
+| [`release-deploy.yml`](.github/workflows/release-deploy.yml) | Tag `v*.*.*` or manual dispatch | Runs full CI gate → builds tarball & `SHA256SUMS.txt` → publishes GitHub Release → deploys atomically to ECS via SSH with `/health` check & automatic rollback |
+
+Required GitHub Actions Secrets for automated ECS deployment:
+- `ECS_HOST`, `ECS_PORT`, `ECS_USER`, `ECS_SSH_KEY` (dedicated Ed25519 deploy key), `ECS_SSH_KNOWN_HOSTS` (pinned server host key)
+- `SR_HEALTH_URL` (optional public/local health check URL; defaults to `http://127.0.0.1:18890/health`)
+
+---
+
+## Development & Verification
+
+```bash
+python3 -m py_compile app/*.py tests/*.py
+PYTHONPATH=. python3 tests/test_compilers.py
+python3 scripts/check_leaks.py
+```
+
+## License
+
+[MIT](LICENSE)

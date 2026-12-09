@@ -1,0 +1,19 @@
+[Unit]
+Description=SmartRoute Hub Multi-Client Subscription & Rule Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smartroute
+WorkingDirectory=/opt/smartroute-hub
+Environment=SR_HOST=127.0.0.1
+Environment=SR_PORT=18890
+Environment=SR_DATA_DIR=/opt/smartroute-hub/data
+Environment=SR_PUBLIC_PREFIX=/smartroute
+ExecStart=/usr/bin/python3 -m app.server
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

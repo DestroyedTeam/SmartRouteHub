@@ -1,0 +1,187 @@
+name: Release & Deploy ECS
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      deploy_ecs:
+        description: "Deploy to production ECS after verification"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Pre-Release Full Verification Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run syntax, shell, unit suite & leak guard
+        run: |
+          python3 -m py_compile app/*.py tests/*.py scripts/*.py
+          bash -n scripts/deploy_ecs.sh scripts/vault.sh
+          PYTHONPATH=. python3 tests/test_compilers.py
+          python3 scripts/check_leaks.py
+
+      - name: Run Gitleaks history-aware secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: "detect --source=. --verbose"
+
+      - name: Validate generated Clash YAML with real Mihomo binary
+        run: |
+          set -euo pipefail
+          MIHOMO_VER="v1.19.10"
+          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-amd64-compatible-${MIHOMO_VER}.gz" -o /tmp/mihomo.gz
+          gunzip -f /tmp/mihomo.gz
+          chmod +x /tmp/mihomo
+          python3 - <<'PY'
+          import tempfile, time
+          from pathlib import Path
+          from app.config_store import ConfigStore
+          from app.compilers import compile_clash_meta
+          from tests.test_compilers import _synthetic_upstream_a, _synthetic_upstream_b
+
+          with tempfile.TemporaryDirectory() as td:
+              store = ConfigStore(td)
+              cfg = store.get_config()
+              cfg["upstreams"] = [
+                  {"id": "a", "name": "A", "url": "https://example.invalid/a", "enabled": True},
+                  {"id": "b", "name": "B", "url": "https://example.invalid/b", "enabled": True},
+              ]
+              cfg["profiles"] = [{"id": "p", "name": "CI", "token": "ci", "include_upstreams": ["a", "b"], "include_personal_rules": False}]
+              store.save_config(cfg)
+              store.write_upstream_cache("a", {"proxies": _synthetic_upstream_a(), "userinfo": {}, "updated_at": int(time.time())})
+              store.write_upstream_cache("b", {"proxies": _synthetic_upstream_b(), "userinfo": {}, "updated_at": int(time.time())})
+              yml, _ = compile_clash_meta(store, cfg["profiles"][0])
+              Path("/tmp/ci-clash.yaml").write_text(yml, encoding="utf-8")
+          PY
+          mkdir -p /tmp/mihomo-work
+          /tmp/mihomo -t -d /tmp/mihomo-work -f /tmp/ci-clash.yaml
+
+  release:
+    name: Build Artifacts & Publish GitHub Release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package clean release tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="smartroute-hub-${TAG}"
+          mkdir -p "dist/${PKG}"
+          cp -a app tests scripts deploy README.md CHANGELOG.md LICENSE VERSION requirements.txt "dist/${PKG}/"
+          find "dist/${PKG}" -name "__pycache__" -exec rm -rf {} +
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "${TAG}" \
+            "dist/smartroute-hub-${TAG}.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            --title "SmartRoute Hub ${TAG}" \
+            --generate-notes
+
+  deploy-ecs:
+    name: Atomic ECS Deployment
+    needs: verify
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') || inputs.deploy_ecs == true) &&
+      github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ECS Secrets are configured
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_SSH_KNOWN_HOSTS: ${{ secrets.ECS_SSH_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$ECS_HOST" ] || [ -z "$ECS_USER" ] || [ -z "$ECS_SSH_KEY" ] || [ -z "$ECS_SSH_KNOWN_HOSTS" ]; then
+            echo "Missing required ECS_HOST / ECS_USER / ECS_SSH_KEY / ECS_SSH_KNOWN_HOSTS secrets." >&2
+            exit 1
+          fi
+
+      - name: Configure SSH deploy key & pinned host key
+        env:
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_SSH_KNOWN_HOSTS: ${{ secrets.ECS_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$ECS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$ECS_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Upload release files and execute atomic swap with rollback
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_PORT: ${{ secrets.ECS_PORT }}
+          ECS_USER: ${{ secrets.ECS_USER }}
+          SR_HEALTH_URL: ${{ secrets.SR_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          PORT="${ECS_PORT:-22}"
+          HEALTH="${SR_HEALTH_URL:-http://127.0.0.1:18890/health}"
+          if [[ ! "$HEALTH" =~ ^https?://[A-Za-z0-9._:/-]+$ ]]; then
+            echo "Invalid SR_HEALTH_URL format" >&2
+            exit 1
+          fi
+          STAGE="/tmp/sr_deploy_${GITHUB_RUN_ID}"
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "$PORT" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes)
+          SCP_OPTS=(-i ~/.ssh/deploy_key -P "$PORT" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes)
+
+          ssh "${SSH_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" bash -s -- "$STAGE" <<'REMOTE_PREP'
+          set -euo pipefail
+          stage="$1"
+          rm -rf -- "$stage"
+          mkdir -p -- "$stage/app"
+          REMOTE_PREP
+          scp "${SCP_OPTS[@]}" app/*.py "${ECS_USER}@${ECS_HOST}:${STAGE}/app/"
+          scp "${SCP_OPTS[@]}" scripts/deploy_ecs.sh "${ECS_USER}@${ECS_HOST}:${STAGE}/deploy_ecs.sh"
+          # Pass STAGE and HEALTH safely via positional arguments (zero remote shell interpolation)
+          ssh "${SSH_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" bash -s -- "$STAGE" "$HEALTH" <<'REMOTE'
+          set -euo pipefail
+          stage="$1"
+          health="$2"
+          chmod +x "$stage/deploy_ecs.sh"
+          "$stage/deploy_ecs.sh" "$stage/app" "$health"
+          rm -rf -- "$stage"
+          REMOTE
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key ~/.ssh/known_hosts

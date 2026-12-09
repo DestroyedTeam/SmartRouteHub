@@ -1,0 +1,30 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Local private vault, keys, plaintext configs, and runtime data (NEVER commit!)
+.local-vault
+.local-vault/
+data/
+*.key
+*.pem
+*id_ed25519*
+*id_rsa*
+credentials.json
+hub-config.yaml
+personal-rules.yaml
+relay-mihomo.yaml
+.env
+.env.*
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.tmp
+*.bak
+dist/
+build/

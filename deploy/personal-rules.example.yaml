@@ -1,0 +1,19 @@
+# Private Operator Overlay Template (copy to <SR_DATA_DIR>/personal-rules.yaml — NEVER commit real values)
+# Only applied to profiles where `include_personal_rules: true`.
+# Profiles with `include_personal_rules: false` (e.g. `friends`) receive ZERO entries from this file.
+
+direct_domains:
+  - ops.example.internal
+
+direct:
+  - [DOMAIN-SUFFIX, ops.example.internal]
+  - [IP-CIDR, 198.51.100.10/32]
+
+process_direct:
+  - [PROCESS-NAME, cloudflared]
+
+proxy:
+  - [DOMAIN, proxy-only.example]
+
+reject:
+  - [DOMAIN, telemetry.example]

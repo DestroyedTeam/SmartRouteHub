@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-verify:
+    name: Test, Secret Scan & Mihomo Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Syntax & shell checks
+        run: |
+          python3 -m py_compile app/*.py tests/*.py scripts/*.py
+          bash -n scripts/deploy_ecs.sh scripts/vault.sh
+
+      - name: Run compiler, ruleset & isolation test suite
+        run: PYTHONPATH=. python3 tests/test_compilers.py
+
+      - name: Run secret & PII leak guard
+        run: python3 scripts/check_leaks.py
+
+      - name: Run Gitleaks history-aware secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: "detect --source=. --verbose"
+
+      - name: Validate generated Clash YAML with real Mihomo binary
+        run: |
+          set -euo pipefail
+          MIHOMO_VER="v1.19.10"
+          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-amd64-compatible-${MIHOMO_VER}.gz" -o /tmp/mihomo.gz
+          gunzip -f /tmp/mihomo.gz
+          chmod +x /tmp/mihomo
+          python3 - <<'PY'
+          import tempfile, time
+          from pathlib import Path
+          from app.config_store import ConfigStore
+          from app.compilers import compile_clash_meta
+          from tests.test_compilers import _synthetic_upstream_a, _synthetic_upstream_b
+
+          with tempfile.TemporaryDirectory() as td:
+              store = ConfigStore(td)
+              cfg = store.get_config()
+              cfg["upstreams"] = [
+                  {"id": "a", "name": "A", "url": "https://example.invalid/a", "enabled": True},
+                  {"id": "b", "name": "B", "url": "https://example.invalid/b", "enabled": True},
+              ]
+              cfg["profiles"] = [{"id": "p", "name": "CI", "token": "ci", "include_upstreams": ["a", "b"], "include_personal_rules": False}]
+              store.save_config(cfg)
+              store.write_upstream_cache("a", {"proxies": _synthetic_upstream_a(), "userinfo": {}, "updated_at": int(time.time())})
+              store.write_upstream_cache("b", {"proxies": _synthetic_upstream_b(), "userinfo": {}, "updated_at": int(time.time())})
+              yml, _ = compile_clash_meta(store, cfg["profiles"][0])
+              Path("/tmp/ci-clash.yaml").write_text(yml, encoding="utf-8")
+          PY
+          mkdir -p /tmp/mihomo-work
+          /tmp/mihomo -t -d /tmp/mihomo-work -f /tmp/ci-clash.yaml
