@@ -1469,12 +1469,12 @@ def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = Fa
 
     rule_sets = []
     if base_url:
+        # Omit deprecated download_detour (sing-box 1.14) and avoid 1.14-only http_clients (preserves Hiddify 1.12 compat)
         rule_sets.append({
             "tag": "geoip-cn",
             "type": "remote",
             "format": "binary",
             "url": f"{base_url.rstrip('/')}/static/geoip-cn.srs",
-            "download_detour": "DIRECT",
         })
         route_rules.append({"rule_set": ["geoip-cn"], "action": "route", "outbound": "DIRECT"})
 
@@ -1496,7 +1496,6 @@ def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = Fa
             ],
             "final": "dns_proxy",
             "strategy": "ipv4_only",
-            "independent_cache": True,
         },
         "inbounds": [
             {
@@ -1676,24 +1675,32 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
         sub_names.add(gname)
         group_lines.append(gline)
 
+    # SR-QA-01: Surfboard 2.37+ strictly requires http:// scheme for fallback/url-test probe URLs
+    def _sf_http_url(u: str) -> str:
+        s = str(u or "http://www.gstatic.com/generate_204").strip()
+        if s.lower().startswith("https://"):
+            return "http://" + s[8:]
+        return s
+
+    sf_probe = "http://www.gstatic.com/generate_204"
     if ur_list:
         add_sub(G_UR, f"{G_UR} = select, {', '.join(ur_list)}")
     if us_sticky:
-        add_sub(G_US_STICKY, f"{G_US_STICKY} = fallback, {', '.join(us_sticky)}, url=https://www.gstatic.com/generate_204, interval=600, timeout=8")
+        add_sub(G_US_STICKY, f"{G_US_STICKY} = fallback, {', '.join(us_sticky)}, url={sf_probe}, interval=600, timeout=8")
     if jp_sticky:
-        add_sub(G_JP_STICKY, f"{G_JP_STICKY} = fallback, {', '.join(jp_sticky)}, url=https://www.gstatic.com/generate_204, interval=600, timeout=8")
+        add_sub(G_JP_STICKY, f"{G_JP_STICKY} = fallback, {', '.join(jp_sticky)}, url={sf_probe}, interval=600, timeout=8")
     if sg_sticky:
-        add_sub(G_SG_STICKY, f"{G_SG_STICKY} = fallback, {', '.join(sg_sticky)}, url=https://www.gstatic.com/generate_204, interval=600, timeout=8")
+        add_sub(G_SG_STICKY, f"{G_SG_STICKY} = fallback, {', '.join(sg_sticky)}, url={sf_probe}, interval=600, timeout=8")
     if reg_auto:
-        add_sub(G_REG_AUTO, f"{G_REG_AUTO} = url-test, {', '.join(reg_auto)}, url=https://www.gstatic.com/generate_204, interval=300, tolerance=80")
+        add_sub(G_REG_AUTO, f"{G_REG_AUTO} = url-test, {', '.join(reg_auto)}, url={sf_probe}, interval=300, tolerance=80")
     for gname, members in ((G_HK, hk_list), (G_JP, jp_list), (G_SG, sg_list), (G_US, us_list), (G_TW, tw_list), (G_UK, uk_list), (G_KR, kr_list)):
         if members:
-            add_sub(gname, f"{gname} = url-test, {', '.join(members)}, url=https://www.gstatic.com/generate_204, interval=300, tolerance=80")
+            add_sub(gname, f"{gname} = url-test, {', '.join(members)}, url={sf_probe}, interval=300, tolerance=80")
     sf_dyn_names = []
     for _code, gname, probe_url, raw_members in cls.get("dynamic_countries", []):
         m_flt = flt(raw_members)
         if m_flt:
-            add_sub(gname, f"{gname} = url-test, {', '.join(m_flt)}, url={probe_url}, interval=300, tolerance=80")
+            add_sub(gname, f"{gname} = url-test, {', '.join(m_flt)}, url={_sf_http_url(probe_url)}, interval=300, tolerance=80")
             sf_dyn_names.append(gname)
     add_sub(G_ALL, f"{G_ALL} = select, {', '.join(all_list)}")
 

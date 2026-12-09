@@ -331,7 +331,7 @@ def render_web_ui(base_path: str) -> str:
       <div class="brand">
         <div class="brand-mark">SR</div>
         <div>
-          <h1>SmartRoute Hub <span class="pill ok">v2.2.0 智能桥接与版本快照引擎</span></h1>
+          <h1>SmartRoute Hub <span class="pill ok">v2.2.1 智能桥接与版本快照引擎</span></h1>
           <div class="brand-sub" id="baseInfo">加载中...</div>
         </div>
       </div>

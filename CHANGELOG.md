@@ -2,6 +2,13 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.2.1] - 2026-12-10
+
+### Fixed
+- **Surfboard 2.37+ Proxy-Group Probe Scheme (`SR-QA-01`, `app/compilers.py`)**: Normalized all `/surfboard.conf` `fallback` and `url-test` probe URLs (including dynamic country groups) to `http://` scheme so Surfboard 2.37.0+ imports cleanly without `url is not http scheme` errors.
+- **`/auto` Multi-Client UA Dispatch (`SR-QA-02`, `app/server.py`)**: Prioritized `karing` before `hiddify`/`sing-box` (fixing Karing composite UA `Karing/... sing-box ... HiddifyNext` misrouting), routed Xray URI clients (`v2rayNG`/`v2rayN`/`V2Box`/`FoXray`/`Streisand`) to `uri.txt`, and kept NekoBox/CMFA/FlClash on `clash.yaml`.
+- **Sing-box 1.14 Deprecation Cleanup (`SR-QA-03`, `app/compilers.py`)**: Removed deprecated `dns.independent_cache` and remote rule-set `download_detour` from `/singbox.json` for zero-warning compatibility with SFA `v1.14.8+` while preserving full Hiddify `v5.9.15` (sing-box 1.12) compatibility.
+
 ## [2.2.0] - 2026-12-10
 
 ### Added

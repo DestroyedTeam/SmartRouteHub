@@ -633,10 +633,11 @@ def test_dynamic_country_auto_grouping_and_removal():
         sb_tags = {o["tag"] for o in sb_doc["outbounds"]}
         for gname in ("🇩🇪 德国节点", "🇳🇱 荷兰节点", "🇨🇦 加拿大节点"):
             assert gname in sb_tags
-        # Surfboard .conf
+        # Surfboard .conf (SR-QA-01: zero url=https:// including dynamic countries!)
         sf_txt, _ = compile_surfboard_conf(store, prof, base_url="https://hub.example.internal")
+        assert "url=https://" not in sf_txt
         for gname in ("🇩🇪 德国节点", "🇳🇱 荷兰节点", "🇨🇦 加拿大节点"):
-            assert f"{gname} = url-test," in sf_txt
+            assert f"{gname} = url-test," in sf_txt and "url=http://" in sf_txt
 
         # Now remove Germany from upstream -> 🇩🇪 德国节点 must disappear with ZERO dangling refs
         store.write_upstream_cache("u1", {"proxies": base_nodes + extra_countries[1:], "userinfo": {}, "updated_at": int(time.time()), "last_status": "ok (direct)"})
@@ -746,7 +747,15 @@ def test_http_server_karing_ua_auth_versions_and_log_redaction():
             },
         ]
         app.store.save_config(cfg)
-        app.store.write_upstream_cache("a", {"proxies": _synthetic_upstream_a()[:4], "userinfo": {}, "updated_at": int(time.time()), "last_status": "ok (direct)"})
+        app.store.write_upstream_cache("a", {
+            "proxies": _synthetic_upstream_a()[:4] + [
+                {"name": "🇯🇵日本高速01|BGP|CUCM", "type": "trojan", "server": "jp1.example", "port": 443, "password": "pw", "sni": "jp1.example", "udp": True},
+                {"name": "🇹🇷 土耳其伊斯坦布尔01", "type": "trojan", "server": "tr1.example", "port": 443, "password": "pw", "sni": "tr1.example", "udp": True},
+            ],
+            "userinfo": {},
+            "updated_at": int(time.time()),
+            "last_status": "ok (direct)",
+        })
         v1 = app.store.write_node_audit({
             "version_id": "v-http-1",
             "updated_at": int(time.time()) - 60,
@@ -818,19 +827,62 @@ def test_http_server_karing_ua_auth_versions_and_log_redaction():
             assert "[CN] [AnyTLS]🇺🇸 US 01ᴬ · 18Mbps" in ka_names
             assert "[WARN] [AnyTLS]🇺🇸 US 01ᴮ · 5Mbps" in ka_names
 
-            # 8. /auto UA routing (SR-R2-04: real assertions, zero `or True`)
+            # 8. /auto UA routing for all 8 Android clients + iOS clients (SR-R2-04 + SR-QA-01/02/03)
+            import base64 as _b64
+
+            # Shadowrocket -> shadowrocket.yaml
             r_auto_sr = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Shadowrocket/2000"}, timeout=5)
             assert r_auto_sr.status_code == 200
             assert "-sr.yaml" in r_auto_sr.headers.get("Content-Disposition", "").lower()
             sr_doc = yaml.safe_load(r_auto_sr.text)
             assert isinstance(sr_doc.get("proxies"), list) and len(sr_doc["proxies"]) >= 3
             assert "proxy-groups" not in sr_doc
-            r_auto_sf = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Surfboard/2.37"}, timeout=5)
+
+            # Surfboard 2.37.0 -> surfboard.conf with zero url=https:// (SR-QA-01)
+            r_auto_sf = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Surfboard/2.37.0"}, timeout=5)
             assert r_auto_sf.status_code == 200 and r_auto_sf.text.startswith("#!MANAGED-CONFIG")
-            r_auto_sb = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "HiddifyNext/5.9"}, timeout=5)
-            assert r_auto_sb.status_code == 200 and "outbounds" in r_auto_sb.json()
-            r_auto_cl = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "clash-verge/2.0"}, timeout=5)
-            assert r_auto_cl.status_code == 200 and "proxy-groups" in yaml.safe_load(r_auto_cl.text)
+            assert "url=https://" not in r_auto_sf.text
+            assert "url=http://www.gstatic.com/generate_204" in r_auto_sf.text
+
+            # Karing composite UA (contains sing-box + HiddifyNext!) -> karing.yaml (NOT singbox.json!) (SR-QA-02)
+            for ep in (f"/sub/{sub_tok}", f"/sub/{sub_tok}/auto"):
+                r_auto_kr = requests.get(
+                    f"{base}{ep}",
+                    headers={"User-Agent": "Karing/1.2.26.2934 (android) sing-box 1.14.0 HiddifyNext"},
+                    timeout=5,
+                )
+                assert r_auto_kr.status_code == 200
+                kr_doc = yaml.safe_load(r_auto_kr.text)
+                assert "proxy-groups" in kr_doc and "✅ [AnyTLS]🇺🇸 US 02ᴬ · 55Mbps" in [p["name"] for p in kr_doc["proxies"]]
+
+            # v2rayNG 2.3.15 & V2Box -> uri.txt base64 URI list (SR-QA-02)
+            for uri_ua in ("v2rayNG/2.3.15", "V2Box/5.16"):
+                r_auto_uri = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": uri_ua}, timeout=5)
+                assert r_auto_uri.status_code == 200
+                assert "text/plain" in r_auto_uri.headers.get("Content-Type", "")
+                decoded = _b64.b64decode(r_auto_uri.text.strip()).decode("utf-8")
+                assert "://" in decoded and "proxy-groups" not in decoded
+
+            # HiddifyNext 5.9.15 & SFA 1.14.8 -> singbox.json with zero 1.14 deprecations (SR-QA-02 + SR-QA-03)
+            for sb_ua in ("HiddifyNext/5.9.15", "SFA/1.14.8 (11408; sing-box 1.14.8; language zh_CN)"):
+                r_auto_sb = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": sb_ua}, timeout=5)
+                assert r_auto_sb.status_code == 200
+                sb_j = r_auto_sb.json()
+                assert "outbounds" in sb_j
+                assert "independent_cache" not in sb_j.get("dns", {})
+                assert "http_clients" not in sb_j
+                for rs in sb_j.get("route", {}).get("rule_set", []):
+                    assert "download_detour" not in rs
+
+            # CMFA, FlClash, NekoBox, Clash Verge -> clash.yaml (SR-QA-02)
+            for cl_ua in (
+                "ClashMetaForAndroid/2.11.37",
+                "FlClash/v0.9.5 clash-verge Platform/android",
+                "NekoBox/Android/1.4.2 (Prefer ClashMeta Format)",
+                "clash-verge/2.0",
+            ):
+                r_auto_cl = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": cl_ua}, timeout=5)
+                assert r_auto_cl.status_code == 200 and "proxy-groups" in yaml.safe_load(r_auto_cl.text)
 
             # 9. Audit versions & atomic rollback via admin API (header auth)
             hdr = {"X-Admin-Token": admin_tok}
@@ -997,12 +1049,16 @@ def test_round2_fixes_and_antigfw_hardening():
         assert "IP-CIDR,203.208.32.0/19,🤖 AI-GOOGLE,no-resolve" in sr_ascii
         assert "IP-CIDR6,2404:6800::/32,🤖 AI-GOOGLE,no-resolve" in sr_ascii
 
-        # Sing-box & Surfboard carry Google CN IP-CIDR & IPv6 CIDR
-        sb_doc = json.loads(compile_singbox_json(store, prof)[0])
+        # Sing-box & Surfboard carry Google CN IP-CIDR & IPv6 CIDR + v2.2.1 QA fixes (SR-QA-01 & SR-QA-03)
+        sb_doc = json.loads(compile_singbox_json(store, prof, base_url="https://example.invalid/sr")[0])
         sb_cidrs = [c for r in sb_doc["route"]["rules"] for c in r.get("ip_cidr", [])]
         assert "203.208.32.0/19" in sb_cidrs and "2404:6800::/32" in sb_cidrs
+        assert "independent_cache" not in sb_doc["dns"]
+        assert "http_clients" not in sb_doc
+        assert len(sb_doc["route"]["rule_set"]) == 1 and "download_detour" not in sb_doc["route"]["rule_set"][0]
         sf_txt, _ = compile_surfboard_conf(store, prof)
         assert "IP-CIDR,203.208.32.0/19," in sf_txt and "IP-CIDR6,2404:6800::/32," in sf_txt
+        assert "url=https://" not in sf_txt and "url=http://www.gstatic.com/generate_204" in sf_txt
 
         # 3. SR-R2-03 & SR-R2-07: rollback allowlist + version_id validation + 0600 file perms
         assert store.rollback_node_audit("index") is None

@@ -240,11 +240,19 @@ def make_handler(app: SmartRouteServer):
                 return
 
             if target == "auto":
+                # SR-QA-02: Strict client UA precedence so composite UAs (e.g. Karing containing sing-box/HiddifyNext)
+                # and Xray URI clients (v2rayNG/V2Box/FoXray/Streisand) always dispatch to their optimal format.
                 if "shadowrocket" in ua:
                     target = "shadowrocket.yaml"
                 elif "surfboard" in ua:
                     target = "surfboard.conf"
-                elif any(k in ua for k in ("hiddify", "sing-box", "sfa", "sfi")):
+                elif "karing" in ua:
+                    target = "karing.yaml"
+                elif any(k in ua for k in ("v2rayng", "v2rayn", "v2box", "foxray", "streisand")) and not any(
+                    k in ua for k in ("clash", "mihomo", "karing", "nekobox", "hiddify", "flclash", "sing-box")
+                ):
+                    target = "uri.txt"
+                elif any(k in ua for k in ("hiddify", "sing-box", "sfa", "sfi")) and "nekobox" not in ua:
                     target = "singbox.json"
                 else:
                     target = "clash.yaml"
