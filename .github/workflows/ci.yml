@@ -39,12 +39,14 @@ jobs:
       - name: Run secret & PII leak guard
         run: python3 scripts/check_leaks.py
 
-      - name: Run Gitleaks history-aware secret scan
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          args: "detect --source=. --verbose"
+      - name: Run Gitleaks history-aware secret scan (open-source CLI)
+        run: |
+          set -euo pipefail
+          GL_VER="8.24.2"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GL_VER}/gitleaks_${GL_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tgz
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+          /tmp/gitleaks detect --source=. --verbose --redact
 
       - name: Validate generated Clash YAML with real Mihomo binary
         run: |
