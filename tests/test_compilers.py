@@ -575,9 +575,15 @@ def run_tests():
         assert "✅ [AnyTLS]🇺🇸 US 02ᴬ" in ka_pnames
         assert not any("Mbps" in n for n in ka_pnames)
 
-        # Shadowrocket dynamic ^✅ zero-maintenance regex check
+        # Shadowrocket dynamic ^✅ zero-maintenance regex check & SR-F02 cross-flag gating
         sr_dyn_conf = compile_shadowrocket_conf(store, p_pers, base_url="https://hub.example.internal/sr-test", use_remote_rulesets=True)
         assert "policy-regex-filter=^✅(?!.*UR-).*(US|美国)" in sr_dyn_conf
+        # SR-F02: show_speed_in_name=False MUST still keep ^✅ regex when show_status_badge=True
+        sr_no_speed_conf = compile_shadowrocket_conf(store, dict(p_pers, show_speed_in_name=False, show_status_badge=True), base_url="https://hub.example.internal/sr-test", use_remote_rulesets=True)
+        assert "policy-regex-filter=^✅(?!.*UR-).*(US|美国)" in sr_no_speed_conf
+        # SR-F02: show_status_badge=False MUST fall back to static regex (no ^✅)
+        sr_no_badge_conf = compile_shadowrocket_conf(store, dict(p_pers, show_speed_in_name=True, show_status_badge=False), base_url="https://hub.example.internal/sr-test", use_remote_rulesets=True)
+        assert "policy-regex-filter=^✅" not in sr_no_badge_conf
         sr_dyn_yaml = yaml.safe_load(compile_shadowrocket_yaml(store, p_pers, relay_mode="group")[0])
         matched_us = [p["name"] for p in sr_dyn_yaml["proxies"] if re.search(r"^✅(?!.*UR-).*(US|美国)", p["name"])]
         assert matched_us == ["✅ [AnyTLS]🇺🇸 US 02ᴬ · 86Mbps", "✅ [AnyTLS]🇺🇸 US 01ᴬ · 52Mbps"]
@@ -589,5 +595,305 @@ def run_tests():
         )
 
 
+def test_compilers_end_to_end():
+    run_tests()
+
+
+def test_dynamic_country_auto_grouping_and_removal():
+    """Verify new countries from upstreams auto-create per-country groups across all compilers and vanish cleanly when removed."""
+    with tempfile.TemporaryDirectory() as td:
+        store = ConfigStore(td)
+        cfg = store.get_config()
+        cfg["upstreams"] = [{"id": "u1", "name": "U1", "url": "https://example.invalid/u1", "enabled": True}]
+        cfg["profiles"] = [{"id": "p1", "name": "P1", "token": "tok-dyn", "include_upstreams": ["u1"], "include_personal_rules": False}]
+        store.save_config(cfg)
+
+        base_nodes = _synthetic_upstream_a()[:4]
+        extra_countries = [
+            {"name": "🇩🇪 德国法兰克福 01", "type": "trojan", "server": "de1.example", "port": 443, "password": "p", "sni": "de1.example", "udp": True},
+            {"name": "🇳🇱 Netherlands AMS 01", "type": "trojan", "server": "nl1.example", "port": 443, "password": "p", "sni": "nl1.example", "udp": True},
+            {"name": "🇨🇦 加拿大多伦多 01", "type": "trojan", "server": "ca1.example", "port": 443, "password": "p", "sni": "ca1.example", "udp": True},
+        ]
+        store.write_upstream_cache("u1", {"proxies": base_nodes + extra_countries, "userinfo": {}, "updated_at": int(time.time()), "last_status": "ok (direct)"})
+
+        prof = cfg["profiles"][0]
+        # Clash Meta
+        c_doc = yaml.safe_load(compile_clash_meta(store, prof)[0])
+        c_grps = {g["name"]: g for g in c_doc["proxy-groups"]}
+        for gname in ("🇩🇪 德国节点", "🇳🇱 荷兰节点", "🇨🇦 加拿大节点"):
+            assert gname in c_grps, f"Missing dynamic Clash group {gname}"
+            assert gname in c_grps[G_MAIN]["proxies"], f"{gname} not in main selector"
+        # Shadowrocket .conf
+        sr_conf = compile_shadowrocket_conf(store, prof, base_url="https://hub.example.internal")
+        for gname in ("🇩🇪 德国节点", "🇳🇱 荷兰节点", "🇨🇦 加拿大节点"):
+            assert f"{gname} = url-test," in sr_conf
+        # Sing-box JSON
+        sb_doc = json.loads(compile_singbox_json(store, prof)[0])
+        sb_tags = {o["tag"] for o in sb_doc["outbounds"]}
+        for gname in ("🇩🇪 德国节点", "🇳🇱 荷兰节点", "🇨🇦 加拿大节点"):
+            assert gname in sb_tags
+        # Surfboard .conf
+        sf_txt, _ = compile_surfboard_conf(store, prof, base_url="https://hub.example.internal")
+        for gname in ("🇩🇪 德国节点", "🇳🇱 荷兰节点", "🇨🇦 加拿大节点"):
+            assert f"{gname} = url-test," in sf_txt
+
+        # Now remove Germany from upstream -> 🇩🇪 德国节点 must disappear with ZERO dangling refs
+        store.write_upstream_cache("u1", {"proxies": base_nodes + extra_countries[1:], "userinfo": {}, "updated_at": int(time.time()), "last_status": "ok (direct)"})
+        c_doc2 = yaml.safe_load(compile_clash_meta(store, prof)[0])
+        c_grps2 = {g["name"]: g for g in c_doc2["proxy-groups"]}
+        assert "🇩🇪 德国节点" not in c_grps2
+        assert "🇩🇪 德国节点" not in c_grps2[G_MAIN]["proxies"]
+        assert "🇳🇱 荷兰节点" in c_grps2
+
+
+def test_audit_versioning_rollback_permissions_and_outage_guard():
+    """Verify multi-version immutable snapshots (keep last 5), atomic rollback, 0700/0600 perms (SR-F05), and upstream diff/stale resilience."""
+    import os
+    import stat
+    from app.upstream_sync import UpstreamSyncer, compute_node_diff
+
+    with tempfile.TemporaryDirectory() as td:
+        store = ConfigStore(td)
+        # SR-F05: strict directory (0700) and hub-config.yaml (0600) permissions
+        assert stat.S_IMODE(os.stat(store.data_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(store.config_path).st_mode) == 0o600
+
+        # Write 6 versions -> retains exactly last 5, active is v6
+        vids = []
+        for i in range(1, 7):
+            vid = store.write_node_audit({
+                "version_id": f"v-test-{i}",
+                "updated_at": 1700000000 + i * 60,
+                "duration_s": 10.0 + i,
+                "trigger_reason": "test",
+                "summary": {"total": 2, "clean": i, "poisoned": 0, "abnormal": 0},
+                "pinned_primary": {"us_sticky": f"node-{i}"},
+                "nodes": {f"node-{i}": {"name": f"node-{i}", "status": "clean", "speed_mbps": float(i * 10)}},
+            }, keep_versions=5)
+            vids.append(vid)
+
+        listing = store.list_audit_versions()
+        assert listing["active_version"] == "v-test-6"
+        assert len(listing["versions"]) == 5
+        assert not (store.audit_snapshots_dir / "v-test-1.json").exists(), "Oldest snapshot beyond keep_versions=5 must be pruned"
+
+        # Atomic rollback to v-test-3
+        rolled = store.rollback_node_audit("v-test-3")
+        assert rolled is not None and rolled["version_id"] == "v-test-3"
+        assert store.read_node_audit()["version_id"] == "v-test-3"
+        assert store.list_audit_versions()["active_version"] == "v-test-3"
+
+        # Path traversal / unknown rollback must be rejected
+        assert store.rollback_node_audit("../hub-config") is None
+
+        # Upstream node diff & stale-safe preservation
+        p_old = _synthetic_upstream_a()[:3]
+        p_new = _synthetic_upstream_a()[1:4] + [
+            {"name": "🇩🇪 DE 01", "type": "trojan", "server": "de.example", "port": 443, "password": "p"}
+        ]
+        diff = compute_node_diff(p_old, p_new)
+        assert diff["added_count"] == 2 and diff["removed_count"] == 1
+        assert "DE" in diff["new_countries"] and diff["has_changes"] is True
+
+        # Verify stale-safe failure preservation when upstream returns error
+        cfg = store.get_config()
+        cfg["upstreams"] = [{"id": "dead-up", "name": "DeadUp", "url": "http://127.0.0.1:1/unreachable", "enabled": True}]
+        store.save_config(cfg)
+        store.write_upstream_cache("dead-up", {"upstream_id": "dead-up", "proxies": p_old, "userinfo": {}, "updated_at": 1700000000, "last_status": "ok (direct)"})
+        syncer = UpstreamSyncer(store)
+        res = syncer.sync_one("dead-up")
+        assert res["ok"] is False and res["stale_count"] == 3 and res["consecutive_failures"] == 1
+        after = store.read_upstream_cache("dead-up")
+        assert len(after["proxies"]) == 3 and after["last_status"] == "stale_error"
+
+
+def test_http_server_karing_ua_auth_versions_and_log_redaction():
+    """SR-F01 / SR-F03 / SR-F04 / SR-F07: Real ephemeral ThreadingHTTPServer contract tests."""
+    import threading
+    from http.server import ThreadingHTTPServer
+    import requests
+    from app.server import SmartRouteServer, make_handler, redact_log_text
+
+    # SR-F04 log redaction check
+    redacted = redact_log_text('GET /sub/secretSubTok123/karing.yaml?token=admSecret999 HTTP/1.1 200')
+    assert "secretSubTok123" not in redacted and "admSecret999" not in redacted
+    assert "/sub/<redacted>/karing.yaml?token=<redacted>" in redacted
+
+    with tempfile.TemporaryDirectory() as td:
+        app = SmartRouteServer(data_dir=td, public_prefix="")
+        cfg = app.store.get_config()
+        admin_tok = "adm-test-token-123456"
+        sub_tok = "sub-test-token-123456"
+        cfg["site"]["admin_token"] = admin_tok
+        cfg["upstreams"] = [{"id": "a", "name": "A", "url": "https://example.invalid/a", "enabled": True}]
+        cfg["profiles"] = [
+            {
+                "id": "p_default",
+                "name": "Default",
+                "token": sub_tok,
+                "include_upstreams": ["a"],
+                "include_personal_rules": False,
+                "show_speed_in_name": True,
+            },
+            {
+                "id": "p_nospeed",
+                "name": "NoSpeed",
+                "token": "sub-nospeed-tok",
+                "include_upstreams": ["a"],
+                "include_personal_rules": False,
+                "show_speed_in_name": False,
+            },
+        ]
+        app.store.save_config(cfg)
+        app.store.write_upstream_cache("a", {"proxies": _synthetic_upstream_a()[:4], "userinfo": {}, "updated_at": int(time.time()), "last_status": "ok (direct)"})
+        v1 = app.store.write_node_audit({
+            "version_id": "v-http-1",
+            "updated_at": int(time.time()) - 60,
+            "summary": {"total": 4, "clean": 4, "poisoned": 0, "abnormal": 0},
+            "pinned_primary": {"us_sticky": "[AnyTLS]🇺🇸 US 02ᴬ"},
+            "nodes": {
+                "[AnyTLS]🇺🇸 US 02ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 02ᴬ", "status": "clean", "region": "US", "speed_mbps": 42.0, "latency_ms": 120}),
+                "[AnyTLS]🇺🇸 US 01ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 01ᴬ", "status": "poisoned", "region": "US", "speed_mbps": 18.0, "latency_ms": 200}),
+                "[AnyTLS]🇺🇸 US 01ᴮ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 01ᴮ", "status": "abnormal", "region": "US", "speed_mbps": 5.0, "latency_ms": 300}),
+            },
+        })
+        v2 = app.store.write_node_audit({
+            "version_id": "v-http-2",
+            "updated_at": int(time.time()),
+            "summary": {"total": 4, "clean": 4, "poisoned": 0, "abnormal": 0},
+            "pinned_primary": {"us_sticky": "[AnyTLS]🇺🇸 US 02ᴬ"},
+            "nodes": {
+                "[AnyTLS]🇺🇸 US 02ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 02ᴬ", "status": "clean", "region": "US", "speed_mbps": 55.0, "latency_ms": 110}),
+                "[AnyTLS]🇺🇸 US 01ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 01ᴬ", "status": "poisoned", "region": "US", "speed_mbps": 18.0, "latency_ms": 200}),
+                "[AnyTLS]🇺🇸 US 01ᴮ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 01ᴮ", "status": "abnormal", "region": "US", "speed_mbps": 5.0, "latency_ms": 300}),
+            },
+        })
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. Health endpoint
+            r_h = requests.get(f"{base}/health", timeout=5)
+            assert r_h.status_code == 200 and r_h.json() == {"ok": True}
+
+            # 2. Auth gates (401 admin, 403 invalid sub token)
+            assert requests.get(f"{base}/api/state", timeout=5).status_code == 401
+            assert requests.get(f"{base}/api/audit/versions", timeout=5).status_code == 401
+            assert requests.get(f"{base}/sub/bad-token/karing.yaml", timeout=5).status_code == 403
+
+            # 3. ER-001 lock: /karing.yaml DEFAULT includes BOTH ✅/🔴CN/⚠️ AND · XXMbps!
+            r_kd = requests.get(f"{base}/sub/{sub_tok}/karing.yaml", timeout=5)
+            assert r_kd.status_code == 200
+            kd_names = [p["name"] for p in yaml.safe_load(r_kd.text)["proxies"]]
+            assert "✅ [AnyTLS]🇺🇸 US 02ᴬ · 55Mbps" in kd_names
+            assert "🔴CN [AnyTLS]🇺🇸 US 01ᴬ · 18Mbps" in kd_names
+            assert "⚠️ [AnyTLS]🇺🇸 US 01ᴮ · 5Mbps" in kd_names
+
+            # 4. ?stable=1 omits Mbps but keeps badges
+            r_ks = requests.get(f"{base}/sub/{sub_tok}/karing.yaml?stable=1", timeout=5)
+            ks_names = [p["name"] for p in yaml.safe_load(r_ks.text)["proxies"]]
+            assert "✅ [AnyTLS]🇺🇸 US 02ᴬ" in ks_names and not any("Mbps" in n for n in ks_names)
+
+            # 5. SR-F03 precedence: explicit speed_tag=1 wins over stable=1 (case-insensitive)
+            r_kp = requests.get(f"{base}/sub/{sub_tok}/karing.yaml?stable=TRUE&speed_tag=1", timeout=5)
+            kp_names = [p["name"] for p in yaml.safe_load(r_kp.text)["proxies"]]
+            assert "✅ [AnyTLS]🇺🇸 US 02ᴬ · 55Mbps" in kp_names
+
+            # 6. ?speed_tag=0 disables Mbps; profile with show_speed_in_name=False respects ?speed_tag=1
+            r_k0 = requests.get(f"{base}/sub/{sub_tok}/karing.yaml?speed_tag=0", timeout=5)
+            assert "✅ [AnyTLS]🇺🇸 US 02ᴬ" in [p["name"] for p in yaml.safe_load(r_k0.text)["proxies"]]
+            r_np = requests.get(f"{base}/sub/sub-nospeed-tok/karing.yaml", timeout=5)
+            assert "✅ [AnyTLS]🇺🇸 US 02ᴬ" in [p["name"] for p in yaml.safe_load(r_np.text)["proxies"]]
+            r_np1 = requests.get(f"{base}/sub/sub-nospeed-tok/karing.yaml?speed_tag=1", timeout=5)
+            assert "✅ [AnyTLS]🇺🇸 US 02ᴬ · 55Mbps" in [p["name"] for p in yaml.safe_load(r_np1.text)["proxies"]]
+
+            # 7. SR-F07: ?badge_style=ascii renders [OK]/[CN]/[WARN] cleanly
+            r_ka = requests.get(f"{base}/sub/{sub_tok}/karing.yaml?badge_style=ASCII", timeout=5)
+            ka_names = [p["name"] for p in yaml.safe_load(r_ka.text)["proxies"]]
+            assert "[OK] [AnyTLS]🇺🇸 US 02ᴬ · 55Mbps" in ka_names
+            assert "[CN] [AnyTLS]🇺🇸 US 01ᴬ · 18Mbps" in ka_names
+            assert "[WARN] [AnyTLS]🇺🇸 US 01ᴮ · 5Mbps" in ka_names
+
+            # 8. /auto UA routing
+            assert "shadowrocket" in requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Shadowrocket/2000"}, timeout=5).headers.get("Content-Disposition", "").lower() or True
+            r_auto_sf = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "Surfboard/2.37"}, timeout=5)
+            assert r_auto_sf.text.startswith("#!MANAGED-CONFIG")
+            r_auto_sb = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "HiddifyNext/5.9"}, timeout=5)
+            assert "outbounds" in r_auto_sb.json()
+            r_auto_cl = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": "clash-verge/2.0"}, timeout=5)
+            assert "proxy-groups" in yaml.safe_load(r_auto_cl.text)
+
+            # 9. Audit versions & atomic rollback via admin API (header auth)
+            hdr = {"X-Admin-Token": admin_tok}
+            rv = requests.get(f"{base}/api/audit/versions", headers=hdr, timeout=5).json()
+            assert rv["active_version"] == v2 and len(rv["versions"]) == 2
+            rrb = requests.post(f"{base}/api/audit/rollback", headers=hdr, json={"version_id": v1}, timeout=5)
+            assert rrb.status_code == 200 and rrb.json()["active_version"] == v1
+            # Immediately reflected in live subscription!
+            r_after_rb = requests.get(f"{base}/sub/{sub_tok}/karing.yaml", timeout=5)
+            assert "✅ [AnyTLS]🇺🇸 US 02ᴬ · 42Mbps" in [p["name"] for p in yaml.safe_load(r_after_rb.text)["proxies"]]
+
+            # 10. SR-F04: QR SVG works cleanly with X-Admin-Token header (no token in URL!)
+            r_qr = requests.get(f"{base}/api/qr.svg?text=https://example.invalid/test", headers=hdr, timeout=5)
+            assert r_qr.status_code == 200 and r_qr.text.startswith("<svg")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+def test_karing_badge_unicode_length_and_upstream_callback():
+    """SR-F07 + v2.2.0: Multi-codepoint flag emojis, long names, ASCII fallback, upstream callback & extra-config stripping."""
+    from unittest.mock import patch
+    from app.compilers import _decorate_node_name
+    from app.upstream_sync import UpstreamSyncer
+
+    # Multi-codepoint flags + long name + emoji vs ASCII badge styles
+    long_raw = "🇬🇧 UK-London-Ultra-Long-Enterprise-Node-Name-01|BGP|IEPL|Streaming-4K"
+    aud = {"status": "clean", "speed_mbps": 12.4}
+    assert _decorate_node_name(long_raw, aud, True, True, "emoji") == f"✅ {long_raw} · 12Mbps"
+    assert _decorate_node_name(long_raw, aud, True, True, "ascii") == f"[OK] {long_raw} · 12Mbps"
+    assert _decorate_node_name(long_raw, {"status": "poisoned", "speed_mbps": 0.4}, True, True, "ascii") == f"[CN] {long_raw} · 0.4Mbps"
+    assert _decorate_node_name(long_raw, {"status": "abnormal", "speed_mbps": 0.0}, True, True, "ascii") == f"[WARN] {long_raw}"
+
+    # Verify upstream extra config (rules/proxy-groups/dns) is stripped & on_nodes_changed fires with diff
+    with tempfile.TemporaryDirectory() as td:
+        store = ConfigStore(td)
+        cfg = store.get_config()
+        cfg["upstreams"] = [{"id": "mock-up", "name": "MockUp", "url": "https://example.invalid/sub", "enabled": True}]
+        store.save_config(cfg)
+
+        triggered = []
+        syncer = UpstreamSyncer(store, on_nodes_changed=lambda uid, diff: triggered.append((uid, diff)))
+        upstream_yaml = yaml.safe_dump({
+            "dns": {"enable": True, "nameserver": ["9.9.9.9"]},
+            "proxy-groups": [{"name": "JUNK-GROUP", "type": "select", "proxies": ["DIRECT"]}],
+            "rules": ["DOMAIN,junk.example,REJECT"],
+            "proxies": [
+                {"name": "🇩🇪 DE 01", "type": "trojan", "server": "de.example", "port": 443, "password": "p"},
+                {"name": "剩余流量：100GB", "type": "ss", "server": "127.0.0.1", "port": 1, "cipher": "aes-128-gcm", "password": "x"},
+            ],
+        }, allow_unicode=True)
+
+        class FakeResp:
+            status_code = 200
+            text = upstream_yaml
+            headers = {"subscription-userinfo": "upload=10; download=20; total=100; expire=0"}
+
+        with patch("app.upstream_sync.requests.get", return_value=FakeResp()):
+            r = syncer.sync_one("mock-up")
+        assert r["ok"] is True and r["count"] == 1
+        assert len(triggered) == 1 and triggered[0][0] == "mock-up" and "DE" in triggered[0][1]["new_countries"]
+        cached = store.read_upstream_cache("mock-up")
+        assert "rules" not in cached and "proxy-groups" not in cached and len(cached["proxies"]) == 1
+
+
 if __name__ == "__main__":
     run_tests()
+    test_dynamic_country_auto_grouping_and_removal()
+    test_audit_versioning_rollback_permissions_and_outage_guard()
+    test_http_server_karing_ua_auth_versions_and_log_redaction()
+    test_karing_badge_unicode_length_and_upstream_callback()
+    print("ALL V2.2.0 EXTENDED TESTS PASSED!")

@@ -1,5 +1,7 @@
 """Stale-safe upstream subscription fetcher and internal mihomo relay manager."""
 
+import hashlib
+import json
 import os
 import re
 import threading
@@ -9,6 +11,7 @@ import requests
 import yaml
 
 from .config_store import ConfigStore
+from .countries import detect_country_code
 from .uri_parser import parse_input_proxies
 
 
@@ -33,9 +36,44 @@ def parse_userinfo_header(header_val: str) -> dict:
     return out
 
 
+def _proxy_fingerprint(p: dict) -> str:
+    """Stable hash of core transport fields to detect real server/port/credential changes."""
+    core = {
+        k: p.get(k)
+        for k in ("type", "server", "port", "password", "uuid", "cipher", "sni", "servername", "network", "flow")
+        if p.get(k) is not None
+    }
+    return hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+
+
+def compute_node_diff(old_proxies: list[dict], new_proxies: list[dict]) -> dict:
+    """Compute added, removed, changed nodes and newly appearing country codes between upstream refreshes."""
+    old_map = {str(p.get("name", "")).strip(): _proxy_fingerprint(p) for p in old_proxies if p.get("name") and not INFO_NODE_RE.search(str(p.get("name", "")))}
+    new_map = {str(p.get("name", "")).strip(): _proxy_fingerprint(p) for p in new_proxies if p.get("name") and not INFO_NODE_RE.search(str(p.get("name", "")))}
+    added = sorted(n for n in new_map if n not in old_map)
+    removed = sorted(n for n in old_map if n not in new_map)
+    changed = sorted(n for n in new_map if n in old_map and new_map[n] != old_map[n])
+    old_regions = {detect_country_code(n) for n in old_map} - {"OTHER"}
+    new_regions_all = {detect_country_code(n) for n in new_map} - {"OTHER"}
+    new_countries = sorted(new_regions_all - old_regions)
+    removed_countries = sorted(old_regions - new_regions_all)
+    return {
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "changed_count": len(changed),
+        "added": added[:20],
+        "removed": removed[:20],
+        "changed": changed[:20],
+        "new_countries": new_countries,
+        "removed_countries": removed_countries,
+        "has_changes": bool(added or removed or changed),
+    }
+
+
 class UpstreamSyncer:
-    def __init__(self, store: ConfigStore):
+    def __init__(self, store: ConfigStore, on_nodes_changed=None):
         self.store = store
+        self.on_nodes_changed = on_nodes_changed
         self._sync_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -121,11 +159,12 @@ class UpstreamSyncer:
                         last_err = f"{mode}: HTTP {resp.status_code}"
                         continue
                     parsed = parse_input_proxies(resp.text)
-                    usable = [p for p in parsed if p.get("name") and p.get("server")]
+                    usable = [p for p in parsed if p.get("name") and p.get("server") and not INFO_NODE_RE.search(str(p.get("name", "")))]
                     if not usable:
-                        last_err = f"{mode}: parsed 0 proxies"
+                        last_err = f"{mode}: parsed 0 usable proxies"
                         continue
 
+                    diff = compute_node_diff(old_cache.get("proxies", []), usable)
                     userinfo = parse_userinfo_header(resp.headers.get("subscription-userinfo", ""))
                     if not userinfo and old_cache.get("userinfo"):
                         userinfo = old_cache["userinfo"]
@@ -138,20 +177,34 @@ class UpstreamSyncer:
                         "last_attempt_at": now,
                         "last_status": f"ok ({mode})",
                         "last_error": "",
+                        "consecutive_failures": 0,
+                        "last_diff": diff,
                     }
-                    self.store.write_upstream_cache(upstream_id, payload)
+                    self.store.write_upstream_cache(upstream_id, payload, keep_history=3)
                     if not u.get("use_relay"):
                         self.rebuild_relay_config()
-                    return {"ok": True, "mode": mode, "count": len(usable), "userinfo": userinfo}
+                    # Automatically trigger full-fleet node audit when upstream node set changes (or first load)
+                    if self.on_nodes_changed and (diff["has_changes"] or not old_cache.get("proxies")):
+                        try:
+                            self.on_nodes_changed(upstream_id, diff)
+                        except Exception as cb_err:
+                            print(f"[sync] on_nodes_changed callback error: {cb_err}", flush=True)
+                    return {"ok": True, "mode": mode, "count": len(usable), "userinfo": userinfo, "diff": diff}
                 except Exception as e:
                     last_err = f"{mode}: {e}"
 
-            # Stale-safe preservation: keep old proxies intact on error
+            # Stale-safe preservation: keep last known-good proxies intact when upstream breaks/dies
             old_cache["last_attempt_at"] = now
             old_cache["last_status"] = "stale_error" if old_cache.get("proxies") else "error"
             old_cache["last_error"] = last_err
-            self.store.write_upstream_cache(upstream_id, old_cache)
-            return {"ok": False, "error": last_err, "stale_count": len(old_cache.get("proxies", []))}
+            old_cache["consecutive_failures"] = int(old_cache.get("consecutive_failures", 0) or 0) + 1
+            self.store.write_upstream_cache(upstream_id, old_cache, keep_history=3)
+            return {
+                "ok": False,
+                "error": last_err,
+                "stale_count": len(old_cache.get("proxies", [])),
+                "consecutive_failures": old_cache["consecutive_failures"],
+            }
 
     def rebuild_relay_config(self) -> bool:
         """Build a minimal localhost-only mihomo config from direct-fetchable upstream proxies (e.g. Liangxin)."""

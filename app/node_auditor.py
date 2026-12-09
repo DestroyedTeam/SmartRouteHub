@@ -22,6 +22,7 @@ import requests
 import yaml
 
 from .config_store import ConfigStore
+from .countries import detect_country_code
 
 INFO_NODE_RE = re.compile(
     r"剩[余餘]流量|套餐到期|到期[时時][间間]|INFI\.pw|若[无無]法|[请請][从從]官[网網]|最新[订訂][阅閱]|官[网網]|重置|续费|續費|地址|群组|频道",
@@ -29,30 +30,6 @@ INFO_NODE_RE = re.compile(
 )
 
 POISONED_COUNTRIES = ("china", "hong kong", "macao", "macau")
-
-REGION_PATTERNS = {
-    "US": re.compile(r"🇺🇸|美国|美國|United\s*States|洛杉矶|洛杉磯|(?:^|[^A-Za-z])US(?:[^A-Za-z]|$)", re.I),
-    "JP": re.compile(r"🇯🇵|日本|Japan|(?:^|[^A-Za-z])JP(?:[^A-Za-z]|$)", re.I),
-    "SG": re.compile(r"🇸🇬|新加坡|Singapore|(?:^|[^A-Za-z])SG(?:[^A-Za-z]|$)", re.I),
-    "HK": re.compile(r"🇭🇰|香港|Hong\s*Kong|(?:^|[^A-Za-z])HK(?:[^A-Za-z]|$)", re.I),
-    "TW": re.compile(r"🇹🇼|🇨🇳台湾|台[湾灣]|Taiwan|(?:^|[^A-Za-z])TW(?:[^A-Za-z]|$)", re.I),
-    "UK": re.compile(r"🇬🇧|英国|英國|伦敦|倫敦|United\s*Kingdom|Britain|(?:^|[^A-Za-z])UK(?:[^A-Za-z]|$)", re.I),
-    "KR": re.compile(r"🇰🇷|韩国|韓國|首尔|首爾|Korea|(?:^|[^A-Za-z])KR(?:[^A-Za-z]|$)", re.I),
-}
-
-GOOGLE_COUNTRY_TO_REGION = {
-    "united states": "US",
-    "japan": "JP",
-    "singapore": "SG",
-    "taiwan": "TW",
-    "united kingdom": "UK",
-    "south korea": "KR",
-    "hong kong": "HK",
-    "china": "CN",
-    "türkiye": "TR",
-    "turkey": "TR",
-    "argentina": "AR",
-}
 
 TOP12_SERVICES = [
     ("google", "Google"),
@@ -89,13 +66,7 @@ def find_mihomo_binary() -> str | None:
 
 
 def _detect_region(name: str, google_country: str = "") -> str:
-    gc = (google_country or "").strip().lower()
-    if gc in GOOGLE_COUNTRY_TO_REGION and GOOGLE_COUNTRY_TO_REGION[gc] not in ("CN",):
-        return GOOGLE_COUNTRY_TO_REGION[gc]
-    for code, pat in REGION_PATTERNS.items():
-        if pat.search(name):
-            return code
-    return "OTHER"
+    return detect_country_code(name, google_country)
 
 
 def _compute_scores(entry: dict) -> dict:
@@ -406,12 +377,14 @@ class NodeAuditor:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._progress_lock = threading.Lock()
+        self._pending_rerun: tuple[str, dict | None] | None = None
         self._progress = {
             "running": False,
             "started_at": 0,
             "stage": "idle",
             "done": 0,
             "total": 0,
+            "trigger_reason": "",
             "last_error": "",
         }
 
@@ -446,12 +419,31 @@ class NodeAuditor:
                 print(f"[audit] background loop error: {e}", flush=True)
             self._stop_event.wait(600)
 
-    def trigger_async(self) -> bool:
-        if self.get_progress().get("running"):
-            return False
-        t = threading.Thread(target=self.run_audit, name="node-audit-manual", daemon=True)
+    def trigger_async(self, trigger_reason: str = "manual", node_diff: dict | None = None) -> bool:
+        with self._progress_lock:
+            if self._progress.get("running"):
+                # Coalesce concurrent upstream/manual trigger into a single queued follow-up audit
+                self._pending_rerun = (trigger_reason, node_diff)
+                return False
+        t = threading.Thread(
+            target=self._run_with_followup,
+            args=(trigger_reason, node_diff),
+            name="node-audit-async",
+            daemon=True,
+        )
         t.start()
         return True
+
+    def _run_with_followup(self, trigger_reason: str, node_diff: dict | None) -> None:
+        reason, diff = trigger_reason, node_diff
+        while True:
+            self.run_audit(trigger_reason=reason, node_diff=diff)
+            with self._progress_lock:
+                nxt = self._pending_rerun
+                self._pending_rerun = None
+            if not nxt:
+                break
+            reason, diff = nxt
 
     def _collect_all_unique_proxies(self) -> list[dict]:
         cfg = self.store.get_config()
@@ -499,7 +491,7 @@ class NodeAuditor:
 
         return nodes
 
-    def run_audit(self) -> dict:
+    def run_audit(self, trigger_reason: str = "scheduled", node_diff: dict | None = None) -> dict:
         if not self._run_lock.acquire(blocking=False):
             return {"ok": False, "error": "audit already running"}
         mihomo_bin = self.mihomo_bin or find_mihomo_binary()
@@ -515,7 +507,15 @@ class NodeAuditor:
         try:
             all_nodes = self._collect_all_unique_proxies()
             total = len(all_nodes)
-            self._set_progress(running=True, started_at=started, stage="starting_mihomo", done=0, total=total, last_error="")
+            self._set_progress(
+                running=True,
+                started_at=started,
+                stage="starting_mihomo",
+                done=0,
+                total=total,
+                trigger_reason=trigger_reason,
+                last_error="",
+            )
             if total == 0:
                 self._set_progress(running=False, stage="idle", done=0, total=0)
                 return {"ok": True, "total": 0}
@@ -766,11 +766,25 @@ class NodeAuditor:
             poisoned_cnt = sum(1 for e in entries if e["status"] == "poisoned")
             abnormal_cnt = sum(1 for e in entries if e["status"] == "abnormal")
             measured_speed_cnt = sum(1 for e in entries if (e.get("download_mbps") or 0) > 0 or (e.get("upload_mbps") or 0) > 0)
+            regions_seen = sorted({e.get("region", "OTHER") for e in entries if e.get("region") and e.get("region") != "OTHER"})
             duration_s = round(time.time() - started, 1)
+
+            # Outage Promotion Guard: if previous active snapshot had >=3 reachable nodes and this run saw 0 reachable
+            # (likely transient ECS outage / DNS hiccup), refuse to overwrite live snapshot so clients stay on v(N-1).
+            prev_summary = prev_audit.get("summary") or {}
+            prev_reachable = int(prev_summary.get("clean", 0) or 0) + int(prev_summary.get("poisoned", 0) or 0)
+            curr_reachable = clean_cnt + poisoned_cnt
+            if prev_reachable >= 3 and curr_reachable == 0:
+                err_msg = f"outage guard rejected promotion: 0/{len(entries)} reachable (kept previous version {prev_audit.get('version_id', 'active')})"
+                self._set_progress(running=False, stage="rejected_outage", done=total, total=total, last_error=err_msg)
+                print(f"[audit] {err_msg}", flush=True)
+                return {"ok": False, "rejected_outage": True, "error": err_msg, "kept_version": prev_audit.get("version_id", "")}
 
             payload = {
                 "updated_at": int(time.time()),
                 "duration_s": duration_s,
+                "trigger_reason": trigger_reason,
+                "node_diff": node_diff or {},
                 "service_catalog": TOP12_SERVICES,
                 "summary": {
                     "total": len(entries),
@@ -778,6 +792,7 @@ class NodeAuditor:
                     "poisoned": poisoned_cnt,
                     "abnormal": abnormal_cnt,
                     "measured_speed": measured_speed_cnt,
+                    "regions": regions_seen,
                     "clean_us": sum(1 for e in entries if e["status"] == "clean" and e["region"] == "US"),
                     "clean_jp": sum(1 for e in entries if e["status"] == "clean" and e["region"] == "JP"),
                     "clean_sg": sum(1 for e in entries if e["status"] == "clean" and e["region"] == "SG"),
@@ -785,13 +800,13 @@ class NodeAuditor:
                 "pinned_primary": new_pinned,
                 "nodes": nodes_dict,
             }
-            self.store.write_node_audit(payload)
+            version_id = self.store.write_node_audit(payload, keep_versions=5)
             self._set_progress(running=False, stage="done", done=total, total=total, last_error="")
             print(
-                f"[audit] completed in {duration_s}s: total={total} clean={clean_cnt} poisoned={poisoned_cnt} abnormal={abnormal_cnt} speed_measured={measured_speed_cnt} pinned={new_pinned}",
+                f"[audit] completed {version_id} ({trigger_reason}) in {duration_s}s: total={total} clean={clean_cnt} poisoned={poisoned_cnt} abnormal={abnormal_cnt} speed_measured={measured_speed_cnt} pinned={new_pinned}",
                 flush=True,
             )
-            return {"ok": True, **payload["summary"], "duration_s": duration_s, "pinned_primary": new_pinned}
+            return {"ok": True, "version_id": version_id, **payload["summary"], "duration_s": duration_s, "pinned_primary": new_pinned}
         except Exception as e:
             self._set_progress(running=False, stage="error", last_error=str(e))
             print(f"[audit] failed: {e}", flush=True)

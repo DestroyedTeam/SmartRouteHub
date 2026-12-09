@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import secrets
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,12 +29,50 @@ from .uri_parser import parse_input_proxies
 from .web_ui import render_web_ui
 
 
+_LOG_SUB_TOK_RE = re.compile(r"(/sub/)([^/\s?]+)")
+_LOG_QS_TOK_RE = re.compile(r"([?&]token=)([^&\s]+)")
+
+
+def redact_log_text(msg: str) -> str:
+    """Redact subscription tokens and admin query tokens before writing HTTP access logs (SR-F04)."""
+    msg = _LOG_SUB_TOK_RE.sub(r"\1<redacted>", msg)
+    msg = _LOG_QS_TOK_RE.sub(r"\1<redacted>", msg)
+    return msg
+
+
+def apply_sub_query_overrides(prof: dict, qs: dict) -> dict:
+    """Apply explicit query overrides with deterministic precedence (SR-F03 / SR-F07):
+    - `speed_tag=1|true` / `speed_tag=0|false` explicitly wins over `stable=1|true`.
+    - `badge_style=ascii|emoji` selects ASCII `[OK]/[CN]/[WARN]` vs default emoji badges.
+    """
+    eff = dict(prof)
+    speed_raw = str((qs.get("speed_tag") or [""])[0]).strip().lower()
+    stable_raw = str((qs.get("stable") or [""])[0]).strip().lower()
+    badge_raw = str((qs.get("badge_style") or [""])[0]).strip().lower()
+
+    if speed_raw in ("1", "true"):
+        eff["show_speed_in_name"] = True
+    elif speed_raw in ("0", "false"):
+        eff["show_speed_in_name"] = False
+    elif stable_raw in ("1", "true"):
+        eff["show_speed_in_name"] = False
+
+    if badge_raw in ("ascii", "emoji"):
+        eff["badge_style"] = badge_raw
+    return eff
+
+
 class SmartRouteServer:
     def __init__(self, data_dir: str, public_prefix: str = ""):
         self.store = ConfigStore(data_dir)
-        self.syncer = UpstreamSyncer(self.store)
-        self.ruleset_syncer = RulesetSyncer(self.store)
         self.auditor = NodeAuditor(self.store)
+        self.syncer = UpstreamSyncer(
+            self.store,
+            on_nodes_changed=lambda uid, diff: self.auditor.trigger_async(
+                trigger_reason=f"upstream_sync:{uid}", node_diff=diff
+            ),
+        )
+        self.ruleset_syncer = RulesetSyncer(self.store)
         self.public_prefix = public_prefix.rstrip("/")
 
 
@@ -42,7 +81,8 @@ def make_handler(app: SmartRouteServer):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
-            sys.stdout.write(f"[http] {self.client_address[0]} - {fmt % args}\n")
+            safe_msg = redact_log_text(fmt % args)
+            sys.stdout.write(f"[http] {self.client_address[0]} - {safe_msg}\n")
             sys.stdout.flush()
 
         def _send(self, code: int, body: bytes | str, content_type: str = "text/plain; charset=utf-8", extra_headers: dict | None = None):
@@ -125,6 +165,7 @@ def make_handler(app: SmartRouteServer):
                 summary["rulesets"] = build_ruleset_summary(app.store)
                 audit = app.store.read_node_audit()
                 audit["progress"] = app.auditor.get_progress()
+                audit["versions"] = app.store.list_audit_versions()
                 summary["audit"] = audit
                 self._send_json(200, summary)
                 return
@@ -135,7 +176,15 @@ def make_handler(app: SmartRouteServer):
                     return
                 audit = app.store.read_node_audit()
                 audit["progress"] = app.auditor.get_progress()
+                audit["versions"] = app.store.list_audit_versions()
                 self._send_json(200, audit)
+                return
+
+            if path == "/api/audit/versions":
+                if not self._check_admin(qs):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                self._send_json(200, app.store.list_audit_versions())
                 return
 
             if path == "/api/qr.svg":
@@ -202,12 +251,9 @@ def make_handler(app: SmartRouteServer):
 
             prof_title = prof.get("name") or f"SmartRoute-{prof['id']}"
             cd = f"attachment; filename*=UTF-8''{quote(prof_title, safe='')}"
+            eff_prof = apply_sub_query_overrides(prof, qs)
 
             if target in ("clash.yaml", "clash", "mihomo.yaml", "karing.yaml", "karing"):
-                eff_prof = prof
-                if target in ("karing.yaml", "karing") and qs.get("speed_tag", ["0"])[0] not in ("1", "true"):
-                    # Karing binds custom auto-select members by exact node name; omit volatile Mbps digits by default so 6h reloads never disconnect
-                    eff_prof = dict(prof, show_speed_in_name=False)
                 text, ui = compile_clash_meta(app.store, eff_prof)
                 hdrs = {
                     "profile-update-interval": "6",
@@ -219,8 +265,8 @@ def make_handler(app: SmartRouteServer):
                 return
 
             if target in ("shadowrocket.yaml", "shadowrocket", "sr.yaml"):
-                relay_mode = qs.get("relay", [prof.get("shadowrocket_relay_mode", "group")])[0]
-                text, ui = compile_shadowrocket_yaml(app.store, prof, relay_mode=relay_mode)
+                relay_mode = qs.get("relay", [eff_prof.get("shadowrocket_relay_mode", "group")])[0]
+                text, ui = compile_shadowrocket_yaml(app.store, eff_prof, relay_mode=relay_mode)
                 hdrs = {
                     "profile-update-interval": "6",
                     "subscription-userinfo": format_userinfo_header(ui),
@@ -230,14 +276,14 @@ def make_handler(app: SmartRouteServer):
                 return
 
             if target in ("shadowrocket.conf", "sr.conf"):
-                use_rs = qs.get("rulesets", ["0"])[0] in ("1", "true")
-                text = compile_shadowrocket_conf(app.store, prof, base_url=base_url, use_remote_rulesets=use_rs)
+                use_rs = str(qs.get("rulesets", ["0"])[0]).strip().lower() in ("1", "true")
+                text = compile_shadowrocket_conf(app.store, eff_prof, base_url=base_url, use_remote_rulesets=use_rs)
                 hdrs = {"Content-Disposition": f"{cd}.conf"}
                 self._send(200, text, "text/plain; charset=utf-8", hdrs)
                 return
 
             if target in ("surfboard.conf", "surfboard"):
-                text, ui = compile_surfboard_conf(app.store, prof, base_url=base_url)
+                text, ui = compile_surfboard_conf(app.store, eff_prof, base_url=base_url)
                 hdrs = {
                     "profile-update-interval": "6",
                     "subscription-userinfo": format_userinfo_header(ui),
@@ -247,8 +293,8 @@ def make_handler(app: SmartRouteServer):
                 return
 
             if target in ("singbox.json", "sing-box.json", "hiddify.json", "hiddify", "singbox"):
-                no_anytls = qs.get("no_anytls", ["0"])[0] in ("1", "true")
-                text, ui = compile_singbox_json(app.store, prof, no_anytls=no_anytls, base_url=base_url)
+                no_anytls = str(qs.get("no_anytls", ["0"])[0]).strip().lower() in ("1", "true")
+                text, ui = compile_singbox_json(app.store, eff_prof, no_anytls=no_anytls, base_url=base_url)
                 hdrs = {
                     "profile-update-interval": "6",
                     "subscription-userinfo": format_userinfo_header(ui),
@@ -258,8 +304,8 @@ def make_handler(app: SmartRouteServer):
                 return
 
             if target in ("uri.txt", "uri", "base64"):
-                no_anytls = qs.get("no_anytls", ["0"])[0] in ("1", "true")
-                text, ui = compile_uri_list(app.store, prof, no_anytls=no_anytls)
+                no_anytls = str(qs.get("no_anytls", ["0"])[0]).strip().lower() in ("1", "true")
+                text, ui = compile_uri_list(app.store, eff_prof, no_anytls=no_anytls)
                 hdrs = {
                     "profile-update-interval": "6",
                     "subscription-userinfo": format_userinfo_header(ui),
@@ -293,8 +339,20 @@ def make_handler(app: SmartRouteServer):
                 return
 
             if path == "/api/audit/run":
-                started = app.auditor.trigger_async()
+                started = app.auditor.trigger_async(trigger_reason="manual")
                 self._send_json(200, {"ok": True, "started": started, "progress": app.auditor.get_progress()})
+                return
+
+            if path == "/api/audit/rollback":
+                vid = str(body.get("version_id", "")).strip()
+                if not vid:
+                    self._send_json(400, {"error": "missing version_id"})
+                    return
+                rolled = app.store.rollback_node_audit(vid)
+                if not rolled:
+                    self._send_json(404, {"error": f"audit version not found: {vid}"})
+                    return
+                self._send_json(200, {"ok": True, "active_version": vid, "summary": rolled.get("summary", {})})
                 return
 
             if path == "/api/audit/settings":
@@ -336,6 +394,7 @@ def make_handler(app: SmartRouteServer):
                         added.append(item)
                     return added
                 added = app.store.update(_add)
+                app.auditor.trigger_async(trigger_reason="custom_proxy_added", node_diff={"added_count": len(added)})
                 self._send_json(200, {"ok": True, "added": len(added), "items": added})
                 return
 
@@ -470,6 +529,8 @@ def make_handler(app: SmartRouteServer):
                     cfg["custom_proxies"] = [x for x in cfg.get("custom_proxies", []) if x["id"] != cid]
                     return before - len(cfg["custom_proxies"])
                 removed = app.store.update(_del)
+                if removed > 0:
+                    app.auditor.trigger_async(trigger_reason="custom_proxy_deleted", node_diff={"removed_count": removed})
                 self._send_json(200, {"ok": removed > 0})
                 return
             self._send_json(404, {"error": "not found"})

@@ -2,6 +2,21 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.2.0] - 2026-12-10
+
+### Added
+- **Immutable Multi-Version Audit Snapshots & Non-Blocking Reads (`app/config_store.py`, `app/node_auditor.py`)**: Retains the last 5 immutable audit snapshots (`cache/audit_snapshots/`) with atomic active-pointer flips so client subscription requests return immediately from the committed snapshot even while a full-fleet audit is running. Includes `GET /api/audit/versions`, `POST /api/audit/rollback`, and Web UI version switcher.
+- **Outage Promotion Guard (`app/node_auditor.py`)**: Refuses to overwrite a healthy active snapshot when a transient ECS network outage yields 0 reachable nodes, preserving `v(N-1)` automatically.
+- **Upstream Fault Isolation, Node Diff & Auto-Audit (`app/upstream_sync.py`, `app/server.py`)**: Extracts only proxy nodes + userinfo (discarding upstream rules/groups/DNS), preserves last known-good cache + 3-version history when an upstream breaks (`stale_error` + `consecutive_failures`), computes exact node diffs (`added` / `removed` / `changed` / `new_countries`), and automatically queues a background full-fleet audit whenever nodes change.
+- **Dynamic 35+ Country Auto-Discovery & Auto-Grouping (`app/countries.py`, `app/compilers.py`)**: Automatically creates per-country `url-test` groups (Germany, France, Netherlands, Canada, Australia, Turkey, Argentina, India, Brazil, etc.) across Clash Meta, Shadowrocket `.conf`, Sing-box JSON, and Surfboard `.conf` whenever upstreams introduce new regions, and removes empty groups automatically with zero dangling references.
+- **Badge & Query Controls (`app/server.py`, `app/compilers.py`)**: Added explicit opt-in `?stable=1` / `?speed_tag=0|1` (deterministic precedence: `speed_tag` overrides `stable`) and `?badge_style=ascii` (`[OK]` / `[CN]` / `[WARN]`) query options.
+- **Security Hardening**: Redacted `/sub/<token>` and `?token=` in HTTP access logs (`SR-F04`), switched Web UI QR code loading to `X-Admin-Token` header (`SR-F04`), and enforced `0700` data/cache directories and `0600` `hub-config.yaml` permissions (`SR-F05`).
+- **Full `pytest` + Live HTTP Integration Test Suite (`tests/test_compilers.py`)**: Added `pytest`-discoverable `test_*` functions with ephemeral `ThreadingHTTPServer` verification covering `/karing.yaml`, `/auto` UA dispatch, auth `401`/`403`, snapshot rollback, dynamic countries, and upstream diff/stale resilience.
+
+### Fixed
+- **Karing Default Badge & Bandwidth Suffix Parity (`ER-001`)**: Restored `/sub/<token>/karing.yaml` to preserve both `✅ / 🔴CN / ⚠️` status badges and `· XXMbps` average bandwidth by default (static names are strictly opt-in via `?stable=1` or `?speed_tag=0`).
+- **Shadowrocket Dynamic Regex Gate (`SR-F02`)**: `compile_shadowrocket_conf` now gates `^✅` dynamic regex on `show_status_badge` rather than `show_speed_in_name`, and fixed Web UI toggle copy accordingly.
+
 ## [2.1.0] - 2026-12-09
 
 ### Added
@@ -14,7 +29,6 @@ All notable changes to **SmartRoute Hub** are documented in this file.
 
 ### Fixed
 - **Hiddify (`v5.9.x`) Sing-box Compatibility**: Residential `detour` in `singbox.json` now targets the highest-ranked concrete leaf proxy outbound instead of a selector group (which Hiddify strips on import).
-- **Karing Zero-Disconnect 6h Reloads**: `/sub/<token>/karing.yaml` preserves `✅ / 🔴CN / ⚠️` status badges while omitting volatile `· XXMbps` suffixes by default (opt-in via `?speed_tag=1`).
 
 ## [2.0.0] - 2026-12-09
 
