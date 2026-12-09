@@ -302,7 +302,16 @@ def make_handler(app: SmartRouteServer):
 
             if target in ("singbox.json", "sing-box.json", "hiddify.json", "hiddify", "singbox"):
                 no_anytls = str(qs.get("no_anytls", ["0"])[0]).strip().lower() in ("1", "true")
-                text, ui = compile_singbox_json(app.store, eff_prof, no_anytls=no_anytls, base_url=base_url)
+                sb_ver_param = str(qs.get("sb_ver", [""])[0]).strip().lower()
+                if sb_ver_param:
+                    sb_v14 = bool(re.match(r"^(?:1\.(?:1[4-9]|[2-9]\d)|[2-9]\.)", sb_ver_param))
+                elif target in ("hiddify.json", "hiddify"):
+                    sb_v14 = False
+                else:
+                    sb_v14 = bool(re.search(r"(?:sing-box|sfa|sfi)[/\s]+(?:1\.(?:1[4-9]|[2-9]\d)|[2-9]\.)", ua))
+                text, ui = compile_singbox_json(
+                    app.store, eff_prof, no_anytls=no_anytls, base_url=base_url, sb_v14=sb_v14
+                )
                 hdrs = {
                     "profile-update-interval": "6",
                     "subscription-userinfo": format_userinfo_header(ui),

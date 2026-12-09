@@ -1305,8 +1305,14 @@ def _rules_to_singbox_route(rule_tuples: list[tuple[str, str]], outbound: str) -
     return out
 
 
-def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = False, base_url: str = "") -> tuple[str, dict]:
-    """Compile Sing-box 1.12+ native JSON (compatible with Karing & Hiddify) with sticky single-country AI/Google exits."""
+def compile_singbox_json(
+    store: ConfigStore,
+    profile: dict,
+    no_anytls: bool = False,
+    base_url: str = "",
+    sb_v14: bool = False,
+) -> tuple[str, dict]:
+    """Compile Sing-box 1.12+/1.14+ native JSON (Hiddify/SFA/SFI) with sticky single-country AI/Google exits."""
     raw_nodes, userinfo = collect_profile_nodes(store, profile)
     if no_anytls:
         nodes = [n for n in raw_nodes if (n.get("type") or "").lower() != "anytls"]
@@ -1468,18 +1474,32 @@ def compile_singbox_json(store: ConfigStore, profile: dict, no_anytls: bool = Fa
     route_rules.extend(_rules_to_singbox_route(LAN_AND_CN_DIRECT_RULES, "DIRECT"))
 
     rule_sets = []
+    http_clients = []
     if base_url:
-        # Omit deprecated download_detour (sing-box 1.14) and avoid 1.14-only http_clients (preserves Hiddify 1.12 compat)
-        rule_sets.append({
-            "tag": "geoip-cn",
-            "type": "remote",
-            "format": "binary",
-            "url": f"{base_url.rstrip('/')}/static/geoip-cn.srs",
-        })
+        if sb_v14:
+            # SR-PR2-01: sing-box 1.14+ requires explicit empty direct http_client (no detour field!) to avoid circular proxy boot EOF & deprecation warnings
+            http_clients.append({"tag": "direct_http"})
+            rule_sets.append({
+                "tag": "geoip-cn",
+                "type": "remote",
+                "format": "binary",
+                "url": f"{base_url.rstrip('/')}/static/geoip-cn.srs",
+                "http_client": "direct_http",
+            })
+        else:
+            # Hiddify v5.9.x / sing-box 1.12: retain download_detour="DIRECT" without 1.14-only http_clients
+            rule_sets.append({
+                "tag": "geoip-cn",
+                "type": "remote",
+                "format": "binary",
+                "url": f"{base_url.rstrip('/')}/static/geoip-cn.srs",
+                "download_detour": "DIRECT",
+            })
         route_rules.append({"rule_set": ["geoip-cn"], "action": "route", "outbound": "DIRECT"})
 
     doc = {
         "log": {"level": "info", "timestamp": True},
+        **({"http_clients": http_clients} if http_clients else {}),
         "dns": {
             "servers": [
                 {"tag": "dns_proxy", "type": "https", "server": "1.1.1.1", "detour": G_MAIN},
@@ -1675,9 +1695,9 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
         sub_names.add(gname)
         group_lines.append(gline)
 
-    # SR-QA-01: Surfboard 2.37+ strictly requires http:// scheme for fallback/url-test probe URLs
+    # SR-QA-01 / SR-PR2-02: Surfboard 2.37+ strictly requires http:// scheme for fallback/url-test probe URLs
     def _sf_http_url(u: str) -> str:
-        s = str(u or "http://www.gstatic.com/generate_204").strip()
+        s = str(u or "").strip() or "http://www.gstatic.com/generate_204"
         if s.lower().startswith("https://"):
             return "http://" + s[8:]
         return s

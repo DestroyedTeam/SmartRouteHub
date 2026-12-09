@@ -863,16 +863,34 @@ def test_http_server_karing_ua_auth_versions_and_log_redaction():
                 decoded = _b64.b64decode(r_auto_uri.text.strip()).decode("utf-8")
                 assert "://" in decoded and "proxy-groups" not in decoded
 
-            # HiddifyNext 5.9.15 & SFA 1.14.8 -> singbox.json with zero 1.14 deprecations (SR-QA-02 + SR-QA-03)
-            for sb_ua in ("HiddifyNext/5.9.15", "SFA/1.14.8 (11408; sing-box 1.14.8; language zh_CN)"):
-                r_auto_sb = requests.get(f"{base}/sub/{sub_tok}/auto", headers={"User-Agent": sb_ua}, timeout=5)
-                assert r_auto_sb.status_code == 200
-                sb_j = r_auto_sb.json()
-                assert "outbounds" in sb_j
-                assert "independent_cache" not in sb_j.get("dns", {})
-                assert "http_clients" not in sb_j
-                for rs in sb_j.get("route", {}).get("rule_set", []):
-                    assert "download_detour" not in rs
+            # HiddifyNext 5.9.15 (sing-box 1.12 -> sb_v14=False) vs SFA 1.14.8 (sing-box 1.14 -> sb_v14=True) (SR-QA-02/03 + SR-PR2-01)
+            for hid_ep in (f"/sub/{sub_tok}/auto", f"/sub/{sub_tok}/singbox.json", f"/sub/{sub_tok}/hiddify.json"):
+                r_hid = requests.get(f"{base}{hid_ep}", headers={"User-Agent": "HiddifyNext/5.9.15"}, timeout=5)
+                assert r_hid.status_code == 200
+                hid_j = r_hid.json()
+                assert "outbounds" in hid_j
+                assert "independent_cache" not in hid_j.get("dns", {})
+                assert "http_clients" not in hid_j
+                assert len(hid_j["route"]["rule_set"]) == 1
+                assert hid_j["route"]["rule_set"][0].get("download_detour") == "DIRECT"
+                assert "http_client" not in hid_j["route"]["rule_set"][0]
+
+            for sfa_ep, sfa_ua in (
+                (f"/sub/{sub_tok}/auto", "SFA (sing-box 1.14.8; language en_US)"),
+                (f"/sub/{sub_tok}/singbox.json", "SFA (sing-box 1.14.8; language en_US)"),
+                (f"/sub/{sub_tok}/auto", "SFA/1.14.8 (11408; sing-box 1.14.8; language zh_CN)"),
+                (f"/sub/{sub_tok}/singbox.json?sb_ver=1.14", "curl/8.0"),
+            ):
+                r_sfa = requests.get(f"{base}{sfa_ep}", headers={"User-Agent": sfa_ua}, timeout=5)
+                assert r_sfa.status_code == 200
+                sfa_j = r_sfa.json()
+                assert "outbounds" in sfa_j
+                assert "independent_cache" not in sfa_j.get("dns", {})
+                assert sfa_j.get("http_clients") == [{"tag": "direct_http"}]
+                assert "detour" not in sfa_j["http_clients"][0]
+                assert len(sfa_j["route"]["rule_set"]) == 1
+                assert sfa_j["route"]["rule_set"][0].get("http_client") == "direct_http"
+                assert "download_detour" not in sfa_j["route"]["rule_set"][0]
 
             # CMFA, FlClash, NekoBox, Clash Verge -> clash.yaml (SR-QA-02)
             for cl_ua in (
@@ -1049,13 +1067,21 @@ def test_round2_fixes_and_antigfw_hardening():
         assert "IP-CIDR,203.208.32.0/19,🤖 AI-GOOGLE,no-resolve" in sr_ascii
         assert "IP-CIDR6,2404:6800::/32,🤖 AI-GOOGLE,no-resolve" in sr_ascii
 
-        # Sing-box & Surfboard carry Google CN IP-CIDR & IPv6 CIDR + v2.2.1 QA fixes (SR-QA-01 & SR-QA-03)
-        sb_doc = json.loads(compile_singbox_json(store, prof, base_url="https://example.invalid/sr")[0])
-        sb_cidrs = [c for r in sb_doc["route"]["rules"] for c in r.get("ip_cidr", [])]
+        # Sing-box & Surfboard carry Google CN IP-CIDR & IPv6 CIDR + v2.2.1 QA fixes (SR-QA-01/03 & SR-PR2-01/02)
+        sb_doc12 = json.loads(compile_singbox_json(store, prof, base_url="https://example.invalid/sr", sb_v14=False)[0])
+        sb_cidrs = [c for r in sb_doc12["route"]["rules"] for c in r.get("ip_cidr", [])]
         assert "203.208.32.0/19" in sb_cidrs and "2404:6800::/32" in sb_cidrs
-        assert "independent_cache" not in sb_doc["dns"]
-        assert "http_clients" not in sb_doc
-        assert len(sb_doc["route"]["rule_set"]) == 1 and "download_detour" not in sb_doc["route"]["rule_set"][0]
+        assert "independent_cache" not in sb_doc12["dns"]
+        assert "http_clients" not in sb_doc12
+        assert len(sb_doc12["route"]["rule_set"]) == 1 and sb_doc12["route"]["rule_set"][0].get("download_detour") == "DIRECT"
+        assert "http_client" not in sb_doc12["route"]["rule_set"][0]
+
+        sb_doc14 = json.loads(compile_singbox_json(store, prof, base_url="https://example.invalid/sr", sb_v14=True)[0])
+        assert "independent_cache" not in sb_doc14["dns"]
+        assert sb_doc14.get("http_clients") == [{"tag": "direct_http"}]
+        assert len(sb_doc14["route"]["rule_set"]) == 1 and sb_doc14["route"]["rule_set"][0].get("http_client") == "direct_http"
+        assert "download_detour" not in sb_doc14["route"]["rule_set"][0]
+
         sf_txt, _ = compile_surfboard_conf(store, prof)
         assert "IP-CIDR,203.208.32.0/19," in sf_txt and "IP-CIDR6,2404:6800::/32," in sf_txt
         assert "url=https://" not in sf_txt and "url=http://www.gstatic.com/generate_204" in sf_txt
