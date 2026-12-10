@@ -13,13 +13,17 @@ from .rules import (
     DEFAULT_PERSONAL_PROCESS_DIRECT_RULES,
     DEFAULT_PERSONAL_PROXY_RULES,
     DEFAULT_PERSONAL_REJECT_RULES,
+    DEFAULT_GOOGLE_QUIC_POLICY,
     DNS_PROTECT_DOMAINS,
     DOMESTIC_DNS_DIRECT_IPS,
     FAKE_IP_FILTER,
+    GOOGLE_QUIC_CLASH_MATCHERS,
+    GOOGLE_QUIC_DOMAIN_KEYWORDS,
+    GOOGLE_QUIC_DOMAIN_SUFFIXES,
     GLOBAL_PROXY_RULES,
     LAN_AND_CN_DIRECT_RULES,
 )
-from .ruleset_sync import get_merged_ai_google_rules
+from .ruleset_sync import get_merged_ai_google_rules, get_merged_cn_rules
 from .uri_parser import proxy_to_uri
 
 INFO_NODE_RE = re.compile(
@@ -465,6 +469,68 @@ def get_personal_rules(store: ConfigStore | None) -> dict:
     }
 
 
+def _effective_google_quic_policy(store: ConfigStore | None, profile: dict) -> str:
+    """Resolve the explicit Google/AI UDP/443 policy with legacy compatibility."""
+    # A profile-level explicit policy wins.  Existing profiles using the old
+    # boolean keep their previous meaning even when the new site default exists.
+    raw = profile.get("google_quic_policy")
+    if raw is None and "block_quic_udp443" in profile:
+        return "reject" if profile.get("block_quic_udp443") is not False else "allow"
+    if raw is None and store is not None:
+        raw = (store.get_config().get("site") or {}).get("google_quic_policy")
+    if raw is None:
+        raw = DEFAULT_GOOGLE_QUIC_POLICY
+    aliases = {
+        "reject": "reject",
+        "block": "reject",
+        "proxy": "proxy",
+        "route": "proxy",
+        "ai": "proxy",
+        "allow": "allow",
+        "off": "allow",
+        "disabled": "allow",
+    }
+    return aliases.get(str(raw).strip().lower(), DEFAULT_GOOGLE_QUIC_POLICY)
+
+
+def _build_clash_google_quic_rules(store: ConfigStore | None, profile: dict, ai_group: str) -> list[str]:
+    policy = _effective_google_quic_policy(store, profile)
+    if policy == "allow":
+        return []
+    target = "REJECT" if policy == "reject" else ai_group
+    return [
+        f"AND,((NETWORK,UDP),(DST-PORT,443),{matcher}),{target}"
+        for matcher in GOOGLE_QUIC_CLASH_MATCHERS
+    ]
+
+
+def _build_shadowrocket_google_quic_rules(store: ConfigStore | None, profile: dict, ai_group: str) -> list[str]:
+    policy = _effective_google_quic_policy(store, profile)
+    if policy == "allow":
+        return []
+    target = "REJECT-NO-DROP" if policy == "reject" else ai_group
+    return [
+        f"AND,((PROTOCOL,UDP),(DEST-PORT,443),{matcher}),{target}"
+        for matcher in GOOGLE_QUIC_CLASH_MATCHERS
+    ]
+
+
+def _build_singbox_google_quic_rule(store: ConfigStore | None, profile: dict, ai_group: str) -> dict | None:
+    policy = _effective_google_quic_policy(store, profile)
+    if policy == "allow":
+        return None
+    rule = {
+        "network": "udp",
+        "port": [443],
+        "domain_keyword": list(GOOGLE_QUIC_DOMAIN_KEYWORDS),
+        "domain_suffix": list(GOOGLE_QUIC_DOMAIN_SUFFIXES),
+        "action": "reject" if policy == "reject" else "route",
+    }
+    if policy == "proxy":
+        rule["outbound"] = ai_group
+    return rule
+
+
 def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_group: str, has_colab_tun: bool = False) -> list[str]:
     rules: list[str] = []
 
@@ -489,23 +555,9 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
         for rtype, val in pr["reject"]:
             rules.append(f"{rtype},{val},REJECT")
 
-    # 3. Targeted QUIC (UDP/443) block ONLY for Google/YouTube/AI domains (avoids breaking domestic voice/video QUIC like Doubao/WeChat)
-    if profile.get("block_quic_udp443", True):
-        for matcher in (
-            "(DOMAIN-KEYWORD,google)",
-            "(DOMAIN-KEYWORD,youtube)",
-            "(DOMAIN-SUFFIX,googlevideo.com)",
-            "(DOMAIN-SUFFIX,gstatic.com)",
-            "(DOMAIN-SUFFIX,gvt1.com)",
-            "(DOMAIN-SUFFIX,gvt2.com)",
-            "(DOMAIN-SUFFIX,1e100.net)",
-            "(DOMAIN-SUFFIX,goog)",
-            "(DOMAIN-SUFFIX,openai.com)",
-            "(DOMAIN-SUFFIX,chatgpt.com)",
-            "(DOMAIN-SUFFIX,anthropic.com)",
-            "(DOMAIN-SUFFIX,claude.ai)",
-        ):
-            rules.append(f"AND,((NETWORK,UDP),(DST-PORT,443),{matcher}),REJECT")
+    # 3. Explicit Google/AI UDP/443 policy.  It never matches domestic QUIC
+    # domains such as Doubao/WeChat, so their UDP behavior is unchanged.
+    rules.extend(_build_clash_google_quic_rules(store, profile, ai_group))
 
     # Authoritative merged Google/Google-CN/GoogleFCM/YouTube/AI rules MUST precede LAN_AND_CN_DIRECT_RULES & GEOIP,CN
     for rtype, val in get_merged_ai_google_rules(store):
@@ -519,6 +571,12 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
             rules.append(f"{rtype},{val},{main_group},no-resolve")
         else:
             rules.append(f"{rtype},{val},{main_group}")
+
+    for rtype, val in get_merged_cn_rules(store):
+        if rtype in ("IP-CIDR", "IP-CIDR6"):
+            rules.append(f"{rtype},{val},DIRECT,no-resolve")
+        else:
+            rules.append(f"{rtype},{val},DIRECT")
 
     for rtype, val in LAN_AND_CN_DIRECT_RULES:
         if rtype in ("IP-CIDR", "IP-CIDR6"):
@@ -840,6 +898,8 @@ def compile_shadowrocket_ruleset(profile: dict, category: str, store: ConfigStor
         if pr:
             for rtype, val in pr["direct"]:
                 lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
+        for rtype, val in get_merged_cn_rules(store):
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
         for rtype, val in LAN_AND_CN_DIRECT_RULES:
             lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "ai-google":
@@ -1049,23 +1109,6 @@ def compile_shadowrocket_conf(
         "[Rule]",
     ]
 
-    if profile.get("block_quic_udp443", True):
-        for matcher in (
-            "(DOMAIN-KEYWORD,google)",
-            "(DOMAIN-KEYWORD,youtube)",
-            "(DOMAIN-SUFFIX,googlevideo.com)",
-            "(DOMAIN-SUFFIX,gstatic.com)",
-            "(DOMAIN-SUFFIX,gvt1.com)",
-            "(DOMAIN-SUFFIX,gvt2.com)",
-            "(DOMAIN-SUFFIX,1e100.net)",
-            "(DOMAIN-SUFFIX,goog)",
-            "(DOMAIN-SUFFIX,openai.com)",
-            "(DOMAIN-SUFFIX,chatgpt.com)",
-            "(DOMAIN-SUFFIX,anthropic.com)",
-            "(DOMAIN-SUFFIX,claude.ai)",
-        ):
-            lines.append(f"AND,((PROTOCOL,UDP),(DEST-PORT,443),{matcher}),REJECT-NO-DROP")
-
     tok = profile.get("token", "")
     if use_remote_rulesets and base_url and tok:
         b = base_url.rstrip("/")
@@ -1074,6 +1117,7 @@ def compile_shadowrocket_conf(
                 lines.append(f"DOMAIN-SUFFIX,{d},DIRECT")
             lines.append(f"RULE-SET,{b}/sub/{tok}/rules/personal-direct.list,DIRECT")
             lines.append(f"RULE-SET,{b}/sub/{tok}/rules/reject.list,REJECT")
+        lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/ai-google.list,{SR_AI}")
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/proxy.list,{SR_MAIN}")
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/direct.list,DIRECT")
@@ -1085,10 +1129,13 @@ def compile_shadowrocket_conf(
                 lines.append(f"{rtype},{val},{SR_MAIN}")
             for rtype, val in pr["reject"]:
                 lines.append(f"{rtype},{val},REJECT")
+        lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
         for rtype, val in get_merged_ai_google_rules(store):
             lines.append(f"{rtype},{val},{SR_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_AI}")
         for rtype, val in GLOBAL_PROXY_RULES:
             lines.append(f"{rtype},{val},{SR_MAIN},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_MAIN}")
+        for rtype, val in get_merged_cn_rules(store):
+            lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
         for rtype, val in LAN_AND_CN_DIRECT_RULES:
             lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
 
@@ -1455,22 +1502,18 @@ def compile_singbox_json(
         {"protocol": "dns", "action": "hijack-dns"},
         {"ip_is_private": True, "action": "route", "outbound": "DIRECT"},
     ]
-    if profile.get("block_quic_udp443", True):
-        route_rules.append({
-            "network": "udp",
-            "port": [443],
-            "domain_keyword": ["google", "youtube"],
-            "domain_suffix": ["googlevideo.com", "gstatic.com", "gvt1.com", "gvt2.com", "1e100.net", "goog", "openai.com", "chatgpt.com", "anthropic.com", "claude.ai"],
-            "action": "reject",
-        })
     pr = get_personal_rules(store) if profile.get("include_personal_rules", False) else None
     if pr:
         route_rules.extend(_rules_to_singbox_route(pr["direct"], "DIRECT"))
         route_rules.extend(_rules_to_singbox_route(pr["proxy"], G_MAIN))
         if pr["reject"]:
             route_rules.append({"domain": [v for _, v in pr["reject"]], "action": "reject"})
+    quic_rule = _build_singbox_google_quic_rule(store, profile, G_AI)
+    if quic_rule:
+        route_rules.append(quic_rule)
     route_rules.extend(_rules_to_singbox_route(get_merged_ai_google_rules(store), G_AI))
     route_rules.extend(_rules_to_singbox_route(GLOBAL_PROXY_RULES, G_MAIN))
+    route_rules.extend(_rules_to_singbox_route(get_merged_cn_rules(store), "DIRECT"))
     route_rules.extend(_rules_to_singbox_route(LAN_AND_CN_DIRECT_RULES, "DIRECT"))
 
     rule_sets = []
@@ -1780,10 +1823,13 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
         for rtype, val in pr["reject"]:
             lines.append(f"{rtype},{val},REJECT")
 
+    lines.extend(_build_shadowrocket_google_quic_rules(store, profile, G_AI))
     for rtype, val in get_merged_ai_google_rules(store):
         lines.append(f"{rtype},{val},{G_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_AI}")
     for rtype, val in GLOBAL_PROXY_RULES:
         lines.append(f"{rtype},{val},{G_MAIN},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_MAIN}")
+    for rtype, val in get_merged_cn_rules(store):
+        lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
     for rtype, val in LAN_AND_CN_DIRECT_RULES:
         lines.append(f"{rtype},{val},DIRECT,no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},DIRECT")
 

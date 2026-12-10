@@ -380,6 +380,8 @@ def run_tests():
             "g.co", "goo.gl", "g.dev", "1e100.net", "gstatic-cn.com", "gstaticcnapps.cn",
             "gkecnapps.cn", "g.cn", "recaptcha-cn.net", "app-measurement.com",
             "app-analytics-services-att.com", "firebaseio.com", "ai.studio",
+            "google-analytics.com", "googleadservices.com", "googlesyndication.com",
+            "googletagmanager.com", "ads.google.com", "fcm.googleapis.com",
             "myaccount.google.com", "antigravity.google", "chatgpt.com", "claude.ai",
             "opencode.ai", "api.opencode.ai", "0emm.com",
         ]
@@ -1245,6 +1247,163 @@ def test_round2_fixes_and_antigfw_hardening():
         assert html.count("getElementById('auditVersionSel')") <= 2  # renderAuditVersions + rollbackAuditVersion only
 
 
+def test_google_policy_ruleset_matrix_and_isolation():
+    """Lock Google grouping, explicit QUIC policy, CN cache validation, and platform filtering."""
+    from unittest.mock import patch
+
+    from app.ruleset_sync import RulesetSyncer
+
+    with tempfile.TemporaryDirectory() as td:
+        store = ConfigStore(td)
+        (Path(td) / "personal-rules.yaml").write_text(
+            yaml.safe_dump({
+                "direct": [["DOMAIN-SUFFIX", "private.example"]],
+                "proxy": [["DOMAIN", "private-proxy.example"]],
+                "reject": [["DOMAIN", "private-reject.example"]],
+            }),
+            encoding="utf-8",
+        )
+        cfg = store.get_config()
+        cfg["site"]["google_quic_policy"] = "reject"
+        cfg["upstreams"] = [{"id": "u", "name": "U", "url": "https://example.invalid/u", "enabled": True}]
+        cfg["profiles"] = [
+            {
+                "id": "personal",
+                "name": "Personal",
+                "token": "tok-personal",
+                "include_upstreams": ["u"],
+                "include_personal_rules": True,
+            },
+            {
+                "id": "friends",
+                "name": "Friends",
+                "token": "tok-friends",
+                "include_upstreams": ["u"],
+                "include_personal_rules": False,
+            },
+        ]
+        store.save_config(cfg)
+        store.write_upstream_cache("u", {
+            "proxies": _synthetic_upstream_a()[:4],
+            "userinfo": {},
+            "updated_at": int(time.time()),
+            "last_status": "ok (direct)",
+        })
+        store.write_ruleset_cache("metacubex_cn_domain", {
+            "source_id": "metacubex_cn_domain",
+            "category": "cn",
+            "rules": [["DOMAIN-SUFFIX", "example.cn"], ["PROCESS-NAME", "ignored.process"]],
+            "updated_at": int(time.time()),
+            "last_status": "ok (test)",
+        })
+        store.write_ruleset_cache("metacubex_cn_ip", {
+            "source_id": "metacubex_cn_ip",
+            "category": "cn",
+            "rules": [["IP-CIDR", "1.0.0.0/8"], ["IP-CIDR6", "2001:db8::/32"]],
+            "updated_at": int(time.time()),
+            "last_status": "ok (test)",
+        })
+
+        personal = cfg["profiles"][0]
+        friends = cfg["profiles"][1]
+
+        # The new CN source format is normalized and unsupported process/package rules are omitted.
+        cidrs = parse_upstream_ruleset("1.0.1.0/24\n2001:db8::/32\nnot-an-ip\n", "cidr_list")
+        assert cidrs == [("IP-CIDR", "1.0.1.0/24"), ("IP-CIDR6", "2001:db8::/32")]
+        classical = parse_upstream_ruleset("PROCESS-NAME,GoogleChrome\nPACKAGE-NAME,com.google.android.gms\nDOMAIN-SUFFIX,example.cn\n", "classical")
+        assert classical == [("DOMAIN-SUFFIX", "example.cn")]
+
+        clash = yaml.safe_load(compile_clash_meta(store, personal)[0])
+        clash_rules = clash["rules"]
+        for domain in (
+            "google-analytics.com",
+            "adservice.google.com",
+            "googlesyndication.com",
+            "googletagmanager.com",
+            "fcm.googleapis.com",
+            "doubleclick.net",
+            "2mdn.net",
+            "admob.com",
+            "adsense.com",
+        ):
+            assert match_clash_domain(clash_rules, domain) == G_AI, domain
+        assert "DOMAIN-SUFFIX,example.cn,DIRECT" in clash_rules
+        assert "IP-CIDR,1.0.0.0/8,DIRECT,no-resolve" in clash_rules
+        assert match_clash_domain(clash_rules, "api.private.example") == "DIRECT"
+        assert match_clash_domain(clash_rules, "private-proxy.example") == G_MAIN
+        assert match_clash_domain(clash_rules, "private-reject.example") == "REJECT"
+        q_reject = [r for r in clash_rules if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)")]
+        assert q_reject and all(r.endswith(",REJECT") for r in q_reject)
+        assert not any(r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") for r in clash_rules)
+
+        sr_conf = compile_shadowrocket_conf(store, personal)
+        sf_conf, _ = compile_surfboard_conf(store, personal)
+        sb_doc = json.loads(compile_singbox_json(store, personal)[0])
+        assert "DOMAIN-SUFFIX,google-analytics.com,🤖 AI-GOOGLE" in sr_conf
+        assert "DOMAIN-SUFFIX,google-analytics.com,🤖 Google & AI (干净防送中)" in sf_conf
+        assert "DOMAIN-SUFFIX,example.cn,DIRECT" in sr_conf
+        assert "DOMAIN-SUFFIX,example.cn,DIRECT" in sf_conf
+        assert any(
+            r.get("network") == "udp" and r.get("action") == "reject"
+            for r in sb_doc["route"]["rules"]
+        )
+        sb_ai = [r for r in sb_doc["route"]["rules"] if r.get("outbound") == G_AI]
+        assert any("google-analytics.com" in r.get("domain_suffix", []) for r in sb_ai)
+        assert "DOMAIN-SUFFIX,google-analytics.com" in compile_shadowrocket_ruleset(personal, "ai-google", store=store)
+        assert "DOMAIN-SUFFIX,example.cn" in compile_shadowrocket_ruleset(personal, "direct", store=store)
+
+        # Shadowrocket YAML and URI output are node/data-only formats: no hidden route policy is emitted.
+        assert "rules" not in yaml.safe_load(compile_shadowrocket_yaml(store, personal)[0])
+        assert "google-analytics.com" not in compile_uri_list(store, personal)[0]
+
+        # Explicit proxy mode routes Google UDP/443 to the same AI group in every route-bearing compiler.
+        proxy_profile = {**personal, "google_quic_policy": "proxy"}
+        clash_proxy = yaml.safe_load(compile_clash_meta(store, proxy_profile)[0])["rules"]
+        assert any(r.endswith(f",{G_AI}") for r in clash_proxy if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)"))
+        sr_proxy = compile_shadowrocket_conf(store, proxy_profile)
+        sf_proxy, _ = compile_surfboard_conf(store, proxy_profile)
+        sb_proxy = json.loads(compile_singbox_json(store, proxy_profile)[0])
+        assert f"AND,((PROTOCOL,UDP),(DEST-PORT,443),(DOMAIN-KEYWORD,google)),🤖 AI-GOOGLE" in sr_proxy
+        assert f"AND,((PROTOCOL,UDP),(DEST-PORT,443),(DOMAIN-KEYWORD,google)),{G_AI}" in sf_proxy
+        sb_quic_proxy = next(r for r in sb_proxy["route"]["rules"] if r.get("network") == "udp")
+        assert sb_quic_proxy["action"] == "route" and sb_quic_proxy["outbound"] == G_AI
+
+        # The site-level switch applies to profiles without an override, while the legacy false flag still disables it.
+        store.update(lambda current: current["site"].update({"google_quic_policy": "proxy"}))
+        site_proxy = yaml.safe_load(compile_clash_meta(store, friends)[0])["rules"]
+        assert any(r.endswith(f",{G_AI}") for r in site_proxy if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)"))
+        legacy_allow = {**personal, "block_quic_udp443": False}
+        assert not any(r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)") for r in yaml.safe_load(compile_clash_meta(store, legacy_allow)[0])["rules"])
+        store.update(lambda current: current["site"].update({"google_quic_policy": "reject"}))
+
+        allow_profile = {**personal, "google_quic_policy": "allow"}
+        assert not any(r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)") for r in yaml.safe_load(compile_clash_meta(store, allow_profile)[0])["rules"])
+        assert not any(r.get("network") == "udp" for r in json.loads(compile_singbox_json(store, allow_profile)[0])["route"]["rules"])
+
+        # Friends never receive personal overlay data, across every full compiler.
+        friend_outputs = [
+            compile_clash_meta(store, friends)[0],
+            compile_shadowrocket_conf(store, friends),
+            compile_surfboard_conf(store, friends)[0],
+            compile_singbox_json(store, friends)[0],
+        ]
+        for private_value in ("private.example", "private-proxy.example", "private-reject.example"):
+            assert all(private_value not in text for text in friend_outputs), private_value
+
+        # A bad upstream response must preserve the last-known-good CN cache.
+        old = store.read_ruleset_cache("metacubex_cn_ip")
+
+        class _BadResponse:
+            status_code = 200
+            text = "<html>404 Not Found</html>"
+
+        with patch("app.ruleset_sync.requests.get", return_value=_BadResponse()):
+            result = RulesetSyncer(store).sync_one("metacubex_cn_ip")
+        assert result["ok"] is False and result["stale_count"] == len(old["rules"])
+        after = store.read_ruleset_cache("metacubex_cn_ip")
+        assert after["rules"] == old["rules"] and after["last_status"] == "stale_error"
+
+
 if __name__ == "__main__":
     run_tests()
     test_dynamic_country_auto_grouping_and_removal()
@@ -1252,4 +1411,5 @@ if __name__ == "__main__":
     test_http_server_karing_ua_auth_versions_and_log_redaction()
     test_karing_badge_unicode_length_and_upstream_callback()
     test_round2_fixes_and_antigfw_hardening()
+    test_google_policy_ruleset_matrix_and_isolation()
     print("ALL V2.2.0 EXTENDED TESTS PASSED!")

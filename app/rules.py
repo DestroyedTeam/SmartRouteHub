@@ -31,6 +31,30 @@ DOMESTIC_DNS_DIRECT_IPS = [
     ("IP-CIDR", "119.29.29.29/32"),
 ]
 
+# Google/AI QUIC is deliberately conservative by default.  `reject` forces a
+# TCP retry for the known Google/AI surface; `proxy` sends UDP/443 directly to
+# the Google/AI group; `allow` leaves the normal domain/IP rules in charge.
+# The profile-level `google_quic_policy` overrides the site default while the
+# legacy `block_quic_udp443` boolean remains supported for old profiles.
+DEFAULT_GOOGLE_QUIC_POLICY = "reject"
+GOOGLE_QUIC_DOMAIN_KEYWORDS = ("google", "youtube")
+GOOGLE_QUIC_DOMAIN_SUFFIXES = (
+    "googlevideo.com",
+    "gstatic.com",
+    "gvt1.com",
+    "gvt2.com",
+    "1e100.net",
+    "goog",
+    "openai.com",
+    "chatgpt.com",
+    "anthropic.com",
+    "claude.ai",
+)
+GOOGLE_QUIC_CLASH_MATCHERS = tuple(
+    [f"(DOMAIN-KEYWORD,{v})" for v in GOOGLE_QUIC_DOMAIN_KEYWORDS]
+    + [f"(DOMAIN-SUFFIX,{v})" for v in GOOGLE_QUIC_DOMAIN_SUFFIXES]
+)
+
 # Exhaustive AI & Google anti-送中 baseline rules (merged with live upstream MetaCubeX + blackmatrix7 rulesets)
 # Strictly placed BEFORE LAN_AND_CN_DIRECT_RULES (DOMAIN-SUFFIX,cn) and GEOIP,CN,DIRECT.
 AI_GOOGLE_RULES = [
@@ -117,6 +141,20 @@ AI_GOOGLE_RULES = [
     ("DOMAIN-SUFFIX", "withgoogle.com"),
     ("DOMAIN-SUFFIX", "xn--ngstr-lra8j.com"),
     ("DOMAIN-SUFFIX", "recaptcha.net"),
+    ("DOMAIN-SUFFIX", "google-analytics.com"),
+    ("DOMAIN-SUFFIX", "googleadservices.com"),
+    ("DOMAIN-SUFFIX", "googlesyndication.com"),
+    ("DOMAIN-SUFFIX", "googletagmanager.com"),
+    ("DOMAIN-SUFFIX", "googletagservices.com"),
+    ("DOMAIN-SUFFIX", "googleweblight.com"),
+    ("DOMAIN-SUFFIX", "googlemail.com"),
+    ("DOMAIN", "analytics.google.com"),
+    ("DOMAIN", "ads.google.com"),
+    ("DOMAIN", "adservice.google.com"),
+    ("DOMAIN", "fcm.googleapis.com"),
+    ("DOMAIN", "mtalk.google.com"),
+    ("DOMAIN", "android.clients.google.com"),
+    ("DOMAIN", "play.googleapis.com"),
     # --- Google Mobile SDK / Telemetry / Cloud / Android / Chrome / Ads ---
     ("DOMAIN-SUFFIX", "app-measurement.com"),
     ("DOMAIN-SUFFIX", "app-measurement.net"),
@@ -473,6 +511,20 @@ DNS_PROTECT_DOMAINS = [
     "+.withgoogle.com",
     "+.recaptcha.net",
     "+.recaptcha-cn.net",
+    "+.google-analytics.com",
+    "+.googleadservices.com",
+    "+.googlesyndication.com",
+    "+.googletagmanager.com",
+    "+.googletagservices.com",
+    "+.googleweblight.com",
+    "+.googlemail.com",
+    "+.analytics.google.com",
+    "+.ads.google.com",
+    "+.adservice.google.com",
+    "+.fcm.googleapis.com",
+    "+.mtalk.google.com",
+    "+.android.clients.google.com",
+    "+.play.googleapis.com",
     # Google mobile SDK / telemetry / CN anti-送中
     "+.app-measurement.com",
     "+.app-measurement.net",
