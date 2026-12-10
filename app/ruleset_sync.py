@@ -1,5 +1,6 @@
-"""Stale-safe upstream authoritative ruleset syncer (MetaCubeX + blackmatrix7) for SmartRoute Hub."""
+"""Stale-safe upstream ruleset syncer (MetaCubeX primary + supplemental sources)."""
 
+import ipaddress
 import threading
 import time
 import requests
@@ -8,7 +9,8 @@ from .config_store import ConfigStore
 from .rules import AI_GOOGLE_RULES, prune_and_merge_rules
 
 
-# Authoritative upstream Google / Google-CN / GoogleFCM / YouTube / Gemini / OpenAI / Claude rulesets.
+# Google/AI sources remain separate from domestic CN sources so a CN list never
+# accidentally routes Google-CN domains into the Google/AI proxy group.
 # Each entry has a primary raw.githubusercontent.com URL and a jsDelivr CDN fallback.
 UPSTREAM_RULESET_SOURCES = [
     {
@@ -110,19 +112,53 @@ UPSTREAM_RULESET_SOURCES = [
             "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Claude/Claude.list",
         ],
     },
+    {
+        "id": "metacubex_cn_domain",
+        "name": "MetaCubeX · CN domains",
+        "category": "cn",
+        "provider": "MetaCubeX",
+        "format": "domain_list",
+        "urls": [
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.list",
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.list",
+        ],
+    },
+    {
+        "id": "metacubex_cn_ip",
+        "name": "MetaCubeX · CN IP",
+        "category": "cn",
+        "provider": "MetaCubeX",
+        "format": "cidr_list",
+        "urls": [
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list",
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.list",
+        ],
+    },
 ]
 
 RULESET_REFRESH_INTERVAL_SECONDS = 24 * 3600
+MAX_RULESET_ENTRIES = 100_000
+SUPPORTED_RULE_TYPES = {"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6"}
 
 
 def parse_upstream_ruleset(text: str, fmt: str) -> list[tuple[str, str]]:
-    """Parse MetaCubeX domain_list or blackmatrix7 classical rule list into (rtype, val) tuples."""
+    """Parse safe, client-portable rule primitives from an upstream payload."""
     out: list[tuple[str, str]] = []
+    fmt = str(fmt or "").strip().lower()
+    if fmt not in {"domain_list", "classical", "cidr_list"}:
+        return out
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("//") or line.startswith(";"):
             continue
-        if fmt == "domain_list":
+        if fmt == "cidr_list":
+            cidr = line.split(",", 1)[0].strip()
+            try:
+                network = ipaddress.ip_network(cidr, strict=False)
+            except ValueError:
+                continue
+            out.append(("IP-CIDR6" if network.version == 6 else "IP-CIDR", str(network)))
+        elif fmt == "domain_list":
             # MetaCubeX geosite .list: "+.example.com" (suffix) or "sub.example.com" (exact) or "regexp:..."
             if line.startswith("regexp:") or line.startswith("keyword:"):
                 continue
@@ -144,6 +180,24 @@ def parse_upstream_ruleset(text: str, fmt: str) -> list[tuple[str, str]]:
     return out
 
 
+def validate_upstream_ruleset(parsed: list[tuple[str, str]], source: dict) -> None:
+    """Reject malformed/implausible upstream content before replacing a good cache."""
+    if not parsed:
+        raise ValueError("parsed 0 rules")
+    if len(parsed) > MAX_RULESET_ENTRIES:
+        raise ValueError(f"parsed rule count exceeds {MAX_RULESET_ENTRIES}")
+    fmt = str(source.get("format") or "").strip().lower()
+    expected = {"domain_list": {"DOMAIN", "DOMAIN-SUFFIX"}, "cidr_list": {"IP-CIDR", "IP-CIDR6"}}
+    if fmt in expected and not any(rt in expected[fmt] for rt, _ in parsed):
+        raise ValueError(f"payload has no {fmt} rules")
+    for entry in parsed:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise ValueError("malformed rule tuple")
+        rt, value = str(entry[0]).upper().strip(), str(entry[1]).strip()
+        if rt not in SUPPORTED_RULE_TYPES or not value:
+            raise ValueError("unsupported or empty rule tuple")
+
+
 def get_merged_ai_google_rules(store: ConfigStore | None) -> list[tuple[str, str]]:
     """
     Combine built-in AI_GOOGLE_RULES with all cached authoritative upstream rulesets,
@@ -152,6 +206,22 @@ def get_merged_ai_google_rules(store: ConfigStore | None) -> list[tuple[str, str
     combined: list[tuple[str, str]] = list(AI_GOOGLE_RULES)
     if store is not None:
         for src in UPSTREAM_RULESET_SOURCES:
+            if str(src.get("category", "ai-google")) != "ai-google":
+                continue
+            cache = store.read_ruleset_cache(src["id"])
+            for entry in cache.get("rules", []):
+                if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                    combined.append((str(entry[0]), str(entry[1])))
+    return prune_and_merge_rules(combined)
+
+
+def get_merged_cn_rules(store: ConfigStore | None) -> list[tuple[str, str]]:
+    """Return validated MetaCubeX CN domain/IP rules, keeping stale cache safe."""
+    combined: list[tuple[str, str]] = []
+    if store is not None:
+        for src in UPSTREAM_RULESET_SOURCES:
+            if str(src.get("category", "ai-google")) != "cn":
+                continue
             cache = store.read_ruleset_cache(src["id"])
             for entry in cache.get("rules", []):
                 if isinstance(entry, (list, tuple)) and len(entry) == 2:
@@ -174,6 +244,8 @@ def build_ruleset_summary(store: ConfigStore) -> dict:
         sources_out.append({
             "id": src["id"],
             "name": src["name"],
+            "category": src.get("category", "ai-google"),
+            "provider": src.get("provider", "supplemental"),
             "rule_count": len(c.get("rules", [])),
             "updated_at": ts,
             "last_attempt_at": int(c.get("last_attempt_at", 0) or 0),
@@ -181,10 +253,12 @@ def build_ruleset_summary(store: ConfigStore) -> dict:
             "last_error": c.get("last_error", ""),
         })
     merged = get_merged_ai_google_rules(store)
+    merged_cn = get_merged_cn_rules(store)
     return {
         "total_sources": len(UPSTREAM_RULESET_SOURCES),
         "synced_sources": ok_count,
         "merged_ai_google_count": len(merged),
+        "merged_cn_count": len(merged_cn),
         "latest_updated_at": latest_ts,
         "sources": sources_out,
     }
@@ -262,14 +336,21 @@ class RulesetSyncer:
                         last_err = f"{label} -> HTTP {resp.status_code}"
                         continue
                     parsed = parse_upstream_ruleset(resp.text, src["format"])
-                    if not parsed:
-                        last_err = f"{label} -> parsed 0 rules"
+                    try:
+                        validate_upstream_ruleset(parsed, src)
+                    except ValueError as validation_error:
+                        last_err = f"{label} -> {validation_error}"
                         continue
                     pruned = prune_and_merge_rules(parsed)
+                    if not pruned:
+                        last_err = f"{label} -> no valid rules after pruning"
+                        continue
                     mode = "relay" if proxies_arg else "direct"
                     payload = {
                         "source_id": src_id,
                         "name": src["name"],
+                        "category": src.get("category", "ai-google"),
+                        "provider": src.get("provider", "supplemental"),
                         "rules": [[rt, v] for rt, v in pruned],
                         "raw_count": len(parsed),
                         "updated_at": now,

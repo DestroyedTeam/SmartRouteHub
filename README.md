@@ -24,7 +24,7 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
 - **Full-Ecosystem Multi-Client Compilers (`app/compilers.py`)**
   | Client / Platform | Endpoint | Highlights |
   |---|---|---|
-  | **Clash Party / Verge / Mihomo / FlClash** | `/sub/<token>/clash.yaml` | DNS deadlock-free DoH (`proxy-server-nameserver` + `respect-rules`), scoped QUIC block, sticky `fallback` groups, `profile-update-interval: 6` |
+  | **Clash Party / Verge / Mihomo / FlClash** | `/sub/<token>/clash.yaml` | DNS deadlock-free DoH (`proxy-server-nameserver` + `respect-rules`), explicit Google/AI QUIC policy, sticky `fallback` groups, `profile-update-interval: 6` |
   | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Full `✅ / 🔴CN / ⚠️` badges + `· XXMbps` bandwidth by default; optional `?stable=1` / `?speed_tag=0` (static names) or `?badge_style=ascii` (`[OK]/[CN]/[WARN]`) |
   | **Shadowrocket (iOS)** | `/sub/<token>/shadowrocket.yaml` + `/shadowrocket.conf` | Plan B (`🚀 节点选择` follows home `PROXY`), dynamic `^✅` zero-maintenance regex groups, remote `RULE-SET` endpoints |
   | **Sing-box 1.12+ (SFI / SFA) & Hiddify** | `/sub/<token>/singbox.json` | Concrete-leaf residential `detour` (Hiddify-safe), native `geoip-cn.srs`, `urltest` sticky groups (`tolerance: 500`, `interrupt_exist_connections: false`) |
@@ -33,6 +33,17 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
 - **Strict Multi-Profile Isolation**
   - Operator-only domains/IPs live in an external private runtime overlay (`<SR_DATA_DIR>/personal-rules.yaml`), never hardcoded in public source.
   - Shared profiles (`include_personal_rules: false`, e.g., `friends`) are verified in CI to contain **zero** operator domains or IPs.
+
+## Routing policy and upstream rule stages
+
+- **Google/AI is one policy group**: built-in coverage and validated MetaCubeX Google, Google-CN, FCM, YouTube, Gemini, telemetry, measurement, and advertising domains/IPs are emitted before generic CN rules. Personal direct/proxy/reject rules remain first and can intentionally override the shared defaults; they are omitted from profiles with `include_personal_rules: false`.
+- **Google/AI UDP/443 is explicit**: the safe default is `google_quic_policy: reject`, which rejects only the Google/AI matchers so clients retry over TCP. Set it to `proxy` to route those UDP packets to the Google/AI group, or `allow` to omit the targeted UDP rule and leave normal domain/IP routing in charge. The legacy `block_quic_udp443: true|false` profile field remains supported. Domestic QUIC domains are not matched by this policy.
+- **CN data is staged and stale-safe**: MetaCubeX CN domain and CN IP lists are primary sources; the older Blackmatrix7 lists remain supplemental rather than being the sole authority. A response must parse into supported, bounded rule primitives and survive pruning before replacing a cache; failed refreshes keep the last known-good cache.
+- **Platform capability boundaries**: Mihomo uses native `GEOIP,CN` and Sing-box can use the native `geoip-cn.srs` rule-set. Shadowrocket/Surfboard rule outputs are limited to traditional domain/CIDR primitives; MRS, Android package/process rules, and unsupported upstream constructs are never pushed to those clients. URI-only and Shadowrocket YAML outputs carry nodes only and do not contain routing rules.
+
+## Read-only region diagnostics
+
+Google's **Your devices** `China`/`Japan` label is a coarse estimate of a session's recent network egress and can remain cached. It is not proof of the device GPS location, Apple Account country, or Google Play country. This project does not change account state or device location settings. For authoritative context, see Google's [device activity](https://myaccount.google.com/intro/device-activity) and [Google IP address guidance](https://support.google.com/a/answer/10026322), Android's [Location Accuracy documentation](https://support.google.com/android/answer/3467281), and Apple's [Apple Account device list](https://support.apple.com/en-us/102649).
 - **Zero-CDN 3-Mode Web Console (`app/web_ui.py`)**
   - System / Light / Dark themes, live audit progress bar, clickable per-node detail modal (multi-tier speed + Top-12 unlock grid), custom residential node manager, and instant SVG QR codes.
 
