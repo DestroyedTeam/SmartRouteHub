@@ -44,11 +44,13 @@ def apply_sub_query_overrides(prof: dict, qs: dict) -> dict:
     """Apply explicit query overrides with deterministic precedence (SR-F03 / SR-F07):
     - `speed_tag=1|true` / `speed_tag=0|false` explicitly wins over `stable=1|true`.
     - `badge_style=ascii|emoji` selects ASCII `[OK]/[CN]/[WARN]` vs default emoji badges.
+    - `name_style=compact|raw` switches between formatted compact names (`🇫🇷 FR · Gravelines · 82Mbps · P76`) and raw upstream names.
     """
     eff = dict(prof)
     speed_raw = str((qs.get("speed_tag") or [""])[0]).strip().lower()
     stable_raw = str((qs.get("stable") or [""])[0]).strip().lower()
     badge_raw = str((qs.get("badge_style") or [""])[0]).strip().lower()
+    name_raw = str((qs.get("name_style") or [""])[0]).strip().lower()
 
     if speed_raw in ("1", "true"):
         eff["show_speed_in_name"] = True
@@ -59,6 +61,8 @@ def apply_sub_query_overrides(prof: dict, qs: dict) -> dict:
 
     if badge_raw in ("ascii", "emoji"):
         eff["badge_style"] = badge_raw
+    if name_raw in ("compact", "raw"):
+        eff["node_name_style"] = name_raw
     return eff
 
 
@@ -228,7 +232,7 @@ def make_handler(app: SmartRouteServer):
                 raw_name = parts[3].lower()
                 is_yaml = raw_name.endswith(".yaml") or raw_name.endswith(".yml")
                 cat = raw_name.replace(".list", "").replace(".yaml", "").replace(".yml", "")
-                if cat not in ("personal-direct", "direct", "ai-google", "proxy", "reject"):
+                if cat not in ("personal-direct", "direct", "ai-google", "proxy", "reject", "cn-domain", "cn-ip"):
                     self._send_json(404, {"error": "unknown ruleset"})
                     return
                 if is_yaml:
@@ -374,10 +378,15 @@ def make_handler(app: SmartRouteServer):
 
             if path == "/api/audit/settings":
                 hours = max(2, min(24, int(body.get("audit_interval_hours", 8) or 8)))
+                concurrency_raw = body.get("speed_test_concurrency")
                 def _set_ah(cfg):
-                    cfg.setdefault("site", {})["audit_interval_hours"] = hours
-                app.store.update(_set_ah)
-                self._send_json(200, {"ok": True, "audit_interval_hours": hours})
+                    site = cfg.setdefault("site", {})
+                    site["audit_interval_hours"] = hours
+                    if concurrency_raw is not None:
+                        site["speed_test_concurrency"] = max(1, min(4, int(concurrency_raw or 1)))
+                    return int(site.get("speed_test_concurrency", 1) or 1)
+                conc = app.store.update(_set_ah)
+                self._send_json(200, {"ok": True, "audit_interval_hours": hours, "speed_test_concurrency": conc})
                 return
 
             if path.startswith("/api/sync/"):
@@ -390,6 +399,7 @@ def make_handler(app: SmartRouteServer):
                 raw = body.get("raw", "")
                 group = body.get("group", "ur_residential")
                 use_relay = bool(body.get("use_relay", True))
+                relay_filter = str(body.get("relay_filter") or "").strip().lower()
                 parsed_list = parse_input_proxies(raw)
                 if not parsed_list:
                     self._send_json(400, {"error": "未能解析出任何有效节点，请检查链接或 YAML 格式"})
@@ -405,6 +415,7 @@ def make_handler(app: SmartRouteServer):
                             "enabled": True,
                             "group": group,
                             "use_relay": use_relay,
+                            **({"relay_filter": relay_filter} if relay_filter else {}),
                             "proxy": p,
                         }
                         cp_list.append(item)

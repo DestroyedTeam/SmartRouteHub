@@ -76,7 +76,7 @@ def _compute_scores(entry: dict) -> dict:
     gemini_ok = (entry.get("gemini_status") == 200) or (svcs.get("gemini", {}).get("ok") is True)
     is_hosting = bool(entry.get("is_hosting", True))
     is_proxy = bool(entry.get("is_proxy", False))
-    is_ur = bool(entry.get("is_custom", False))
+    is_ur = bool(entry.get("is_custom", False)) and str(entry.get("custom_group") or "") != "self_hosted"
     latency_ms = int(entry.get("latency_ms") or 0)
     down_mbps = float(entry.get("download_mbps") or entry.get("speed_mbps") or 0.0)
     up_mbps = float(entry.get("upload_mbps") or 0.0)
@@ -130,7 +130,7 @@ def _query_ip_purity_batch(ips: list[str], relay_proxy: str = "") -> dict[str, d
         return {}
     out: dict[str, dict] = {}
     proxies_arg = {"http": relay_proxy, "https": relay_proxy} if relay_proxy else None
-    url = "http://ip-api.com/batch?fields=query,status,countryCode,isp,org,as,mobile,proxy,hosting"
+    url = "http://ip-api.com/batch?fields=query,status,countryCode,city,isp,org,as,mobile,proxy,hosting"
     for i in range(0, len(uniq_ips), 90):
         chunk = uniq_ips[i : i + 90]
         for p_arg in (None, proxies_arg) if proxies_arg else (None,):
@@ -143,6 +143,7 @@ def _query_ip_purity_batch(ips: list[str], relay_proxy: str = "") -> dict[str, d
                             if isinstance(item, dict) and item.get("status") == "success" and item.get("query"):
                                 out[item["query"]] = {
                                     "ip_country": item.get("countryCode", ""),
+                                    "city": item.get("city", ""),
                                     "isp": item.get("isp", ""),
                                     "org": item.get("org", ""),
                                     "asn": item.get("as", ""),
@@ -156,22 +157,47 @@ def _query_ip_purity_batch(ips: list[str], relay_proxy: str = "") -> dict[str, d
     return out
 
 
-def _measure_cf_download(px: dict, size_bytes: int, max_secs: float, retries: int = 2) -> float:
-    """Measure Cloudflare download throughput (Mbps) for a given payload size with retries."""
+def _measure_cf_download(
+    px: dict,
+    size_bytes: int,
+    max_secs: float,
+    retries: int = 2,
+    steady_state: bool = False,
+) -> float:
+    """Measure Cloudflare download throughput (Mbps) for a given payload size with retries.
+
+    When steady_state=True (large tier), excludes the initial 0.6s TCP slow-start/TLS ramp
+    if sufficient post-ramp bytes arrive so sustained throughput reflects real pipe speed.
+    """
     url = f"https://speed.cloudflare.com/__down?bytes={size_bytes}"
     for attempt in range(retries):
         try:
             t0 = time.monotonic()
             total = 0
+            ramp_t: float | None = None
+            ramp_bytes = 0
             with requests.get(url, proxies=px, timeout=(4, max_secs + 1.0), stream=True) as resp:
                 if resp.status_code == 200:
                     for chunk in resp.iter_content(chunk_size=65536):
                         if chunk:
                             total += len(chunk)
-                        if time.monotonic() - t0 >= max_secs:
+                        now = time.monotonic()
+                        if steady_state and ramp_t is None and (now - t0) >= 0.6:
+                            ramp_t = now
+                            ramp_bytes = total
+                        if now - t0 >= max_secs:
                             break
-            elapsed = max(0.03, time.monotonic() - t0)
+            t_end = time.monotonic()
+            elapsed = max(0.03, t_end - t0)
             if total >= min(16384, size_bytes // 2):
+                if (
+                    steady_state
+                    and ramp_t is not None
+                    and elapsed >= 1.2
+                    and (t_end - ramp_t) >= 0.4
+                    and (total - ramp_bytes) >= 262_144
+                ):
+                    return round(((total - ramp_bytes) * 8.0) / ((t_end - ramp_t) * 1_000_000.0), 2)
                 return round((total * 8.0) / (elapsed * 1_000_000.0), 2)
         except Exception:
             if attempt + 1 < retries:
@@ -460,7 +486,14 @@ class NodeAuditor:
         nodes: list[dict] = []
         seen: set[str] = set()
 
-        def add(p: dict, is_custom: bool, use_relay: bool, source_label: str) -> None:
+        def add(
+            p: dict,
+            is_custom: bool,
+            use_relay: bool,
+            source_label: str,
+            custom_group: str = "",
+            relay_filter: str = "",
+        ) -> None:
             cp = copy.deepcopy(p)
             base_name = str(cp.get("name", "")).strip()
             if not base_name or INFO_NODE_RE.search(base_name) or cp.get("type") == "direct":
@@ -476,6 +509,9 @@ class NodeAuditor:
                 "is_custom": is_custom,
                 "use_relay": use_relay,
                 "source": source_label,
+                "custom_group": custom_group,
+                "relay_filter": str(relay_filter or "").strip().lower(),
+                "proxy_type": str(cp.get("type") or "").strip().lower(),
             }
             nodes.append(cp)
 
@@ -486,7 +522,15 @@ class NodeAuditor:
             if not p.get("server"):
                 continue
             p["name"] = item.get("name") or p.get("name") or item["id"]
-            add(p, True, bool(item.get("use_relay", False)), item.get("group", "custom"))
+            grp = str(item.get("group") or "custom")
+            add(
+                p,
+                True,
+                bool(item.get("use_relay", False)),
+                grp,
+                custom_group=grp,
+                relay_filter=str(item.get("relay_filter") or ""),
+            )
 
         for u in cfg.get("upstreams", []):
             if not u.get("enabled", True):
@@ -530,7 +574,31 @@ class NodeAuditor:
                 self._set_progress(running=False, stage="idle", done=0, total=0)
                 return {"ok": True, "total": 0}
 
-            airport_names = [n["name"] for n in all_nodes if not n["_audit_meta"]["is_custom"]]
+            airport_nodes_list = [n for n in all_nodes if not n["_audit_meta"]["is_custom"]]
+            airport_names = [n["name"] for n in airport_nodes_list]
+
+            def _anytls_relay_rank(n: dict) -> tuple[int, str]:
+                nm = n["name"]
+                if "HK" in nm or "香港" in nm:
+                    return (0, nm)
+                if "SG" in nm or "新加坡" in nm:
+                    return (1, nm)
+                if "JP" in nm or "日本" in nm:
+                    return (2, nm)
+                if "US" in nm or "美国" in nm:
+                    return (3, nm)
+                return (4, nm)
+
+            anytls_relay_pool = [
+                n["name"]
+                for n in sorted(
+                    [
+                        n for n in airport_nodes_list
+                        if n["_audit_meta"].get("proxy_type") == "anytls" or "anytls" in n["name"].lower()
+                    ],
+                    key=_anytls_relay_rank,
+                )
+            ]
             relay_pool = [
                 n for n in airport_names
                 if any(k in n for k in ("日本高速", "日本专线", "新加坡", "JP", "SG", "US"))
@@ -545,8 +613,11 @@ class NodeAuditor:
             for idx, n in enumerate(all_nodes):
                 meta = n["_audit_meta"]
                 cp = {k: v for k, v in n.items() if not k.startswith("_")}
-                if meta["use_relay"] and relay_pool:
-                    cp["dialer-proxy"] = "AUDIT-RELAY"
+                if meta["use_relay"]:
+                    if meta.get("relay_filter") == "anytls" and anytls_relay_pool:
+                        cp["dialer-proxy"] = "AUDIT-RELAY-ANYTLS"
+                    elif relay_pool:
+                        cp["dialer-proxy"] = "AUDIT-RELAY"
                 proxies_clean.append(cp)
                 pt = base_port + idx
                 listeners.append({
@@ -582,7 +653,19 @@ class NodeAuditor:
                         "url": "https://www.gstatic.com/generate_204",
                         "interval": 300,
                         "timeout": 5000,
-                    }
+                    },
+                    *(
+                        [{
+                            "name": "AUDIT-RELAY-ANYTLS",
+                            "type": "fallback",
+                            "proxies": anytls_relay_pool[:12],
+                            "url": "https://www.gstatic.com/generate_204",
+                            "interval": 300,
+                            "timeout": 5000,
+                        }]
+                        if anytls_relay_pool
+                        else []
+                    ),
                 ],
                 "listeners": listeners,
                 "rules": ["MATCH,DIRECT"],
@@ -612,6 +695,7 @@ class NodeAuditor:
                     "name": name,
                     "source": meta["source"],
                     "is_custom": meta["is_custom"],
+                    "custom_group": meta.get("custom_group", ""),
                     "status": "abnormal",
                     "exit_ip": "",
                     "cf_loc": "",
@@ -628,6 +712,7 @@ class NodeAuditor:
                     "speed_mbps": 0.0,
                     "services": {},
                     "unlock_count": 0,
+                    "city": "",
                     "isp": "",
                     "org": "",
                     "asn": "",
@@ -685,24 +770,27 @@ class NodeAuditor:
             ip_meta = _query_ip_purity_batch([e["exit_ip"] for e in entries], relay_proxy=relay_url)
             for e in entries:
                 info = ip_meta.get(e["exit_ip"])
+                is_residential_custom = bool(e["is_custom"]) and e.get("custom_group") != "self_hosted"
                 if info:
+                    e["city"] = info.get("city", "")
                     e["isp"] = info.get("isp", "")
                     e["org"] = info.get("org", "")
                     e["asn"] = info.get("asn", "")
                     e["is_hosting"] = info.get("is_hosting", True)
                     e["is_proxy"] = info.get("is_proxy", False)
-                    if e["is_custom"] or (not e["is_hosting"] and not e["is_proxy"]):
+                    if is_residential_custom or (not e["is_hosting"] and not e["is_proxy"]):
                         e["ip_type"] = "residential"
                     elif info.get("is_mobile"):
                         e["ip_type"] = "mobile"
                     else:
                         e["ip_type"] = "datacenter"
-                elif e["is_custom"]:
+                elif is_residential_custom:
                     e["is_hosting"] = False
                     e["ip_type"] = "residential"
 
-            # Stage 3: Multi-tier Cloudflare Speed Benchmark (Small 100KB + Medium 1MB + Large 5MB + Upload 512KB)
-            # Runs on 100% of nodes including abnormal nodes, with retries so NO reachable node is left without bandwidth!
+            # Stage 3: Multi-tier Cloudflare Speed Benchmark (Small 100KB + Medium 1MB + Steady-State Large 10MB + Upload 512KB)
+            # Default concurrency=1 (serial) avoids contending on a 100 Mbps ECS pipe while clients read v(N-1) non-blockingly.
+            speed_workers = max(1, min(4, int(cfg.get("site", {}).get("speed_test_concurrency", 1) or 1)))
             self._set_progress(stage="speed_test", done=0, total=len(entries))
             sp_counter = {"n": 0}
 
@@ -710,20 +798,40 @@ class NodeAuditor:
                 pt = port_map[entry["name"]]
                 px = {"http": f"http://127.0.0.1:{pt}", "https": f"http://127.0.0.1:{pt}"}
 
-                # Small (100KB), Medium (1MB), Large (5MB, capped 5.5s stream) downloads with retries
-                sp_small = _measure_cf_download(px, 100_000, max_secs=4.0, retries=2)
-                sp_med = _measure_cf_download(px, 1_000_000, max_secs=4.5, retries=2) if sp_small > 0 or entry["latency_ms"] > 0 else _measure_cf_download(px, 1_000_000, max_secs=4.0, retries=1)
-                sp_large = _measure_cf_download(px, 5_000_000, max_secs=5.5, retries=2) if (sp_med > 0 or sp_small > 0) else 0.0
-                # Upload (512KB) with retry
-                sp_up = _measure_cf_upload(px, 512_000, max_secs=5.0, retries=2) if (sp_small > 0 or sp_med > 0 or entry["latency_ms"] > 0) else _measure_cf_upload(px, 256_000, max_secs=4.0, retries=1)
+                is_dead = entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry["exit_ip"]
+                if is_dead:
+                    sp_small = _measure_cf_download(px, 100_000, max_secs=2.0, retries=1)
+                    if sp_small <= 0:
+                        with counter_lock:
+                            sp_counter["n"] += 1
+                            self._set_progress(done=sp_counter["n"])
+                        return
+                else:
+                    sp_small = _measure_cf_download(px, 100_000, max_secs=3.0, retries=2)
+
+                sp_med = (
+                    _measure_cf_download(px, 1_000_000, max_secs=3.5, retries=2)
+                    if (sp_small > 0 or entry["latency_ms"] > 0)
+                    else _measure_cf_download(px, 1_000_000, max_secs=3.0, retries=1)
+                )
+                sp_large = (
+                    _measure_cf_download(px, 10_000_000, max_secs=4.5, retries=2, steady_state=True)
+                    if (sp_med > 0 or sp_small > 0)
+                    else 0.0
+                )
+                sp_up = (
+                    _measure_cf_upload(px, 512_000, max_secs=4.0, retries=2)
+                    if (sp_small > 0 or sp_med > 0 or entry["latency_ms"] > 0)
+                    else _measure_cf_upload(px, 256_000, max_secs=3.5, retries=1)
+                )
 
                 entry["speed_small_mbps"] = round(sp_small, 1)
                 entry["speed_medium_mbps"] = round(sp_med, 1)
                 entry["speed_large_mbps"] = round(sp_large, 1)
                 entry["upload_mbps"] = round(sp_up, 1)
 
-                # Weighted download average favoring sustained large/medium throughput over tiny burst
-                dl_weights = [(sp_large, 0.50), (sp_med, 0.35), (sp_small, 0.15)]
+                # Weighted download average favoring sustained steady-state large throughput over short bursts
+                dl_weights = [(sp_large, 0.60), (sp_med, 0.28), (sp_small, 0.12)]
                 valid_dl = [(v, w) for v, w in dl_weights if v > 0]
                 if valid_dl:
                     w_sum = sum(w for _, w in valid_dl)
@@ -743,9 +851,12 @@ class NodeAuditor:
                     sp_counter["n"] += 1
                     self._set_progress(done=sp_counter["n"])
 
-            # Concurrency=3 prevents saturating ECS link while keeping full-fleet benchmark ~2.5 min
-            with ThreadPoolExecutor(max_workers=3) as ex:
-                list(ex.map(probe_speed_full, entries))
+            if speed_workers <= 1:
+                for entry in entries:
+                    probe_speed_full(entry)
+            else:
+                with ThreadPoolExecutor(max_workers=speed_workers) as ex:
+                    list(ex.map(probe_speed_full, entries))
 
             # Stage 4: Final Scoring + Sticky Primary Hysteresis
             nodes_dict: dict[str, dict] = {}

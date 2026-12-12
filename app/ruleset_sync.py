@@ -137,8 +137,15 @@ UPSTREAM_RULESET_SOURCES = [
 ]
 
 RULESET_REFRESH_INTERVAL_SECONDS = 24 * 3600
-MAX_RULESET_ENTRIES = 100_000
+# Real MetaCubeX geosite/cn.list has ~110k+ entries, so allow up to 200k validated entries.
+MAX_RULESET_ENTRIES = 200_000
+# Never inline tens of thousands of CN rules directly into mobile configs (protects iOS 50MB NE memory limit);
+# full MetaCubeX CN lists remain available on dedicated /rules/cn-domain.list & /rules/cn-ip.list endpoints.
+MAX_INLINE_CN_RULES = 500
 SUPPORTED_RULE_TYPES = {"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6"}
+
+_MERGED_CN_CACHE_LOCK = threading.Lock()
+_MERGED_CN_CACHE: dict[tuple, list[tuple[str, str]]] = {}
 
 
 def parse_upstream_ruleset(text: str, fmt: str) -> list[tuple[str, str]]:
@@ -215,18 +222,48 @@ def get_merged_ai_google_rules(store: ConfigStore | None) -> list[tuple[str, str
     return prune_and_merge_rules(combined)
 
 
-def get_merged_cn_rules(store: ConfigStore | None) -> list[tuple[str, str]]:
-    """Return validated MetaCubeX CN domain/IP rules, keeping stale cache safe."""
-    combined: list[tuple[str, str]] = []
-    if store is not None:
-        for src in UPSTREAM_RULESET_SOURCES:
-            if str(src.get("category", "ai-google")) != "cn":
-                continue
+def get_merged_cn_rules(
+    store: ConfigStore | None,
+    max_inline: int | None = None,
+    source_ids: tuple[str, ...] | None = None,
+) -> list[tuple[str, str]]:
+    """Return validated MetaCubeX CN domain/IP rules, keeping stale cache safe and guarding mobile inline size."""
+    if store is None:
+        return []
+    wanted = set(source_ids) if source_ids else None
+    cn_sources = [
+        src for src in UPSTREAM_RULESET_SOURCES
+        if str(src.get("category", "ai-google")) == "cn"
+        and (wanted is None or src["id"] in wanted)
+    ]
+    sig_parts = []
+    for src in cn_sources:
+        p = store.ruleset_cache_path(src["id"])
+        try:
+            st = p.stat()
+            sig_parts.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig_parts.append((str(p), 0, 0))
+    cache_key = (tuple(sorted(wanted)) if wanted is not None else None, tuple(sig_parts))
+
+    with _MERGED_CN_CACHE_LOCK:
+        cached = _MERGED_CN_CACHE.get(cache_key)
+    if cached is None:
+        combined: list[tuple[str, str]] = []
+        for src in cn_sources:
             cache = store.read_ruleset_cache(src["id"])
             for entry in cache.get("rules", []):
                 if isinstance(entry, (list, tuple)) and len(entry) == 2:
                     combined.append((str(entry[0]), str(entry[1])))
-    return prune_and_merge_rules(combined)
+        cached = prune_and_merge_rules(combined)
+        with _MERGED_CN_CACHE_LOCK:
+            if len(_MERGED_CN_CACHE) > 32:
+                _MERGED_CN_CACHE.clear()
+            _MERGED_CN_CACHE[cache_key] = cached
+
+    if max_inline is not None and len(cached) > max_inline:
+        return []
+    return list(cached)
 
 
 def build_ruleset_summary(store: ConfigStore) -> dict:

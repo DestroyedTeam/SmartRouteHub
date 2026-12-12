@@ -31,6 +31,21 @@ DOMESTIC_DNS_DIRECT_IPS = [
     ("IP-CIDR", "119.29.29.29/32"),
 ]
 
+# Overseas anti-fraud / anti-proxy portals & domestic-served CDN download hosts that reject proxy IPs.
+# Only domains verified directly reachable from China mainland are listed here
+# (GFW-blocked roots such as bandwagonhost.com and cloudcone.com are intentionally excluded).
+ANTI_FRAUD_DIRECT_RULES = [
+    ("DOMAIN-SUFFIX", "dmit.io"),
+    ("DOMAIN-SUFFIX", "bwh81.net"),
+    ("DOMAIN-SUFFIX", "bwh88.net"),
+    ("DOMAIN-SUFFIX", "bwh89.net"),
+    ("DOMAIN-SUFFIX", "kiwivm.64clouds.com"),
+    ("DOMAIN-SUFFIX", "racknerd.com"),
+    ("DOMAIN-SUFFIX", "greencloudvps.com"),
+    ("DOMAIN-SUFFIX", "dl.steam.clngaa.com"),
+    ("DOMAIN-SUFFIX", "xz.pphimalayanrt.com"),
+]
+
 # Google/AI QUIC is deliberately conservative by default.  `reject` forces a
 # TCP retry for the known Google/AI surface; `proxy` sends UDP/443 directly to
 # the Google/AI group; `allow` leaves the normal domain/IP rules in charge.
@@ -627,8 +642,8 @@ def _has_ancestor_suffix(domain: str, suffix_set: set[str]) -> bool:
     return False
 
 
-def _sanitize_domain(val: str) -> str:
-    d = val.strip().lower()
+def sanitize_domain(val: str) -> str:
+    d = str(val or "").strip().lower()
     if d.startswith("+."):
         d = d[2:]
     d = d.lstrip(".").rstrip(".")
@@ -637,6 +652,9 @@ def _sanitize_domain(val: str) -> str:
     if not _VALID_DOMAIN_RE.match(d):
         return ""
     return d
+
+
+_sanitize_domain = sanitize_domain
 
 
 def prune_and_merge_rules(rule_tuples: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -699,16 +717,36 @@ def prune_and_merge_rules(rule_tuples: list[tuple[str, str]]) -> list[tuple[str,
     # 3. Keywords: deduplicate & sort
     kept_keywords = sorted(raw_keywords)
 
-    # 4. IPv4 & IPv6 CIDRs: preserve exact supernet subsumption without merging unrelated IPs
+    # 4. IPv4 & IPv6 CIDRs: preserve exact supernet subsumption in O(N * prefix_bits) time
     kept_cidrs: list[ipaddress.IPv4Network] = []
+    kept_v4_by_len: dict[int, set[int]] = {}
     for net in sorted(set(raw_cidrs), key=lambda n: (n.prefixlen, int(n.network_address))):
-        if not any(net.subnet_of(parent) for parent in kept_cidrs):
+        addr_int = int(net.network_address)
+        subsumed = False
+        for plen, parent_set in kept_v4_by_len.items():
+            if plen <= net.prefixlen:
+                shift = 32 - plen
+                if ((addr_int >> shift) << shift) in parent_set:
+                    subsumed = True
+                    break
+        if not subsumed:
             kept_cidrs.append(net)
+            kept_v4_by_len.setdefault(net.prefixlen, set()).add(addr_int)
 
     kept_cidrs6: list[ipaddress.IPv6Network] = []
+    kept_v6_by_len: dict[int, set[int]] = {}
     for net6 in sorted(set(raw_cidrs6), key=lambda n: (n.prefixlen, int(n.network_address))):
-        if not any(net6.subnet_of(parent) for parent in kept_cidrs6):
+        addr_int6 = int(net6.network_address)
+        subsumed6 = False
+        for plen, parent_set in kept_v6_by_len.items():
+            if plen <= net6.prefixlen:
+                shift = 128 - plen
+                if ((addr_int6 >> shift) << shift) in parent_set:
+                    subsumed6 = True
+                    break
+        if not subsumed6:
             kept_cidrs6.append(net6)
+            kept_v6_by_len.setdefault(net6.prefixlen, set()).add(addr_int6)
 
     out: list[tuple[str, str]] = []
     for d in kept_domains:
