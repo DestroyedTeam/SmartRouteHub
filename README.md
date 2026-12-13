@@ -19,13 +19,13 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
   - Spins up an isolated ephemeral `mihomo` listener pool to audit every node independently.
   - **Authoritative Google GeoIP Check**: Queries `policies.google.com/terms?hl=en` (`Country version`) with retries to separate **Clean (`✅`)**, **China-Poisoned (`🔴CN`)**, and **Abnormal (`⚠️`)** nodes.
   - **Top-12 Global Service Unlock Matrix**: Parallel per-node checks for **Google, Gemini, AI Studio, ChatGPT, Claude, OpenCode, YouTube, Netflix, Disney+, GitHub, X/Twitter, and Perplexity**.
-  - **100% Coverage Multi-Tier Cloudflare Benchmark**: Measures 3-sample RTT + jitter, 100KB / 1MB / 5MB weighted download, and 512KB upload with retries on every node, displaying down/up average bandwidth.
+  - **100% Coverage Serial Steady-State Cloudflare Benchmark**: Runs strictly serially by default (`site.speed_test_concurrency: 1`, configurable `1..4`) so a 100 Mbps ECS egress pipe is never saturated by concurrent tests; measures 3-sample RTT + jitter, 100KB / 1MB / steady-state 10MB download (excluding initial slow-start ramp), 512KB upload, and `ip-api.com/batch` city + purity metadata.
   - **Sticky Single-Country Fallback + Hysteresis Pinning**: Pins the #1 clean node per country (`🇺🇸 / 🇯🇵 / 🇸🇬`) with a composite-score hysteresis margin so AI/Google sessions stay on a single stable exit IP and only fail over if the primary dies.
 - **Full-Ecosystem Multi-Client Compilers (`app/compilers.py`)**
   | Client / Platform | Endpoint | Highlights |
   |---|---|---|
-  | **Clash Party / Verge / Mihomo / FlClash** | `/sub/<token>/clash.yaml` | DNS deadlock-free DoH (`proxy-server-nameserver` + `respect-rules`), scoped QUIC block, sticky `fallback` groups, `profile-update-interval: 6` |
-  | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Full `✅ / 🔴CN / ⚠️` badges + `· XXMbps` bandwidth by default; optional `?stable=1` / `?speed_tag=0` (static names) or `?badge_style=ascii` (`[OK]/[CN]/[WARN]`) |
+  | **Clash Party / Verge / Mihomo / FlClash** | `/sub/<token>/clash.yaml` | DNS deadlock-free DoH (`proxy-server-nameserver` + `respect-rules`), explicit Google/AI QUIC policy, sticky `fallback` groups, `profile-update-interval: 6` |
+  | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Full `✅ / 🔴CN / ⚠️` badges + `· XXMbps` bandwidth by default; optional `?stable=1` / `?speed_tag=0`, `?badge_style=ascii`, or `?name_style=compact` (`✅ 🇫🇷 FR · Gravelines · 82Mbps · P76`) |
   | **Shadowrocket (iOS)** | `/sub/<token>/shadowrocket.yaml` + `/shadowrocket.conf` | Plan B (`🚀 节点选择` follows home `PROXY`), dynamic `^✅` zero-maintenance regex groups, remote `RULE-SET` endpoints |
   | **Sing-box 1.12+ (SFI / SFA) & Hiddify** | `/sub/<token>/singbox.json` | Concrete-leaf residential `detour` (Hiddify-safe), native `geoip-cn.srs`, `urltest` sticky groups (`tolerance: 500`, `interrupt_exist_connections: false`) |
   | **Surfboard (Android)** | `/sub/<token>/surfboard.conf` | Managed config (`#!MANAGED-CONFIG interval=21600`), auto-skips unsupported protocols |
@@ -33,6 +33,18 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
 - **Strict Multi-Profile Isolation**
   - Operator-only domains/IPs live in an external private runtime overlay (`<SR_DATA_DIR>/personal-rules.yaml`), never hardcoded in public source.
   - Shared profiles (`include_personal_rules: false`, e.g., `friends`) are verified in CI to contain **zero** operator domains or IPs.
+
+## Routing policy and upstream rule stages
+
+- **Google/AI is one policy group**: built-in coverage and validated MetaCubeX Google, Google-CN, FCM, YouTube, Gemini, telemetry, measurement, and advertising domains/IPs are emitted before generic CN rules. Personal direct/proxy/reject rules remain first and can intentionally override the shared defaults; they are omitted from profiles with `include_personal_rules: false`.
+- **Google/AI UDP/443 is explicit**: the safe default is `google_quic_policy: reject`, which rejects only the Google/AI matchers so clients retry over TCP. Set it to `proxy` to route those UDP packets to the Google/AI group, or `allow` to omit the targeted UDP rule and leave normal domain/IP routing in charge. The legacy `block_quic_udp443: true|false` profile field remains supported. Domestic QUIC domains are not matched by this policy.
+- **CN data is staged, stale-safe, and mobile-OOM-guarded**: MetaCubeX CN domain (`geosite/cn.list`, ~110k+ entries) and CN IP (`geoip/cn.list`, ~5.4k CIDRs) are primary sources validated up to 200k entries with `O(N * prefix_bits)` supernet deduplication. Full lists are staged and served on dedicated `/sub/<token>/rules/cn-domain.list` and `/sub/<token>/rules/cn-ip.list` (and `.yaml`) endpoints; default inline subscriptions intentionally cap inlined CN rules (`MAX_INLINE_CN_RULES = 500` with fast short-circuit) and rely on curated `LAN_AND_CN_DIRECT_RULES` + native `GEOIP,CN` / `geoip-cn.srs` to protect iOS NetworkExtension 50MB memory limits.
+- **Anti-fraud direct bypass & self-hosted AnyTLS chaining**: China-direct-reachable anti-proxy portals (`dmit.io`, `bwh81/88/89.net`, `kiwivm.64clouds.com`, `racknerd.com`, `greencloudvps.com`, plus optional `direct_bypass_domains`) route `DIRECT` after Google/AI rules without disturbing GFW-blocked roots. Custom proxies with `group: self_hosted` auto-group into their real country (never polluting `🏠 家宽专线 (UR)`), and `relay_filter: anytls` builds a dedicated `🔗 AnyTLS 链式前置` (HK→SG→JP→US) chain across Clash, Shadowrocket, Sing-box (concrete leaf `detour`), and the ephemeral auditor.
+- **Platform capability boundaries**: Mihomo uses native `GEOIP,CN`, Sing-box uses native `geoip-cn.srs`, Shadowrocket uses `REJECT-NO-DROP` for Google QUIC reject while Surfboard uses built-in `REJECT` (never `REJECT-NO-DROP`). Shadowrocket/Surfboard rule outputs are limited to traditional domain/CIDR primitives; MRS and Android package/process rules are never pushed to those clients.
+
+## Read-only region diagnostics
+
+Google's **Your devices** `China`/`Japan` label is a coarse estimate of a session's recent network egress and can remain cached. It is not proof of the device GPS location, Apple Account country, or Google Play country. This project does not change account state or device location settings. For authoritative context, see Google's [device activity](https://myaccount.google.com/intro/device-activity) and [Google IP address guidance](https://support.google.com/a/answer/10026322), Android's [Location Accuracy documentation](https://support.google.com/android/answer/3467281), and Apple's [Apple Account device list](https://support.apple.com/en-us/102649).
 - **Zero-CDN 3-Mode Web Console (`app/web_ui.py`)**
   - System / Light / Dark themes, live audit progress bar, clickable per-node detail modal (multi-tier speed + Top-12 unlock grid), custom residential node manager, and instant SVG QR codes.
 

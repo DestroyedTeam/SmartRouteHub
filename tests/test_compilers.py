@@ -380,6 +380,8 @@ def run_tests():
             "g.co", "goo.gl", "g.dev", "1e100.net", "gstatic-cn.com", "gstaticcnapps.cn",
             "gkecnapps.cn", "g.cn", "recaptcha-cn.net", "app-measurement.com",
             "app-analytics-services-att.com", "firebaseio.com", "ai.studio",
+            "google-analytics.com", "googleadservices.com", "googlesyndication.com",
+            "googletagmanager.com", "ads.google.com", "fcm.googleapis.com",
             "myaccount.google.com", "antigravity.google", "chatgpt.com", "claude.ai",
             "opencode.ai", "api.opencode.ai", "0emm.com",
         ]
@@ -1245,6 +1247,554 @@ def test_round2_fixes_and_antigfw_hardening():
         assert html.count("getElementById('auditVersionSel')") <= 2  # renderAuditVersions + rollbackAuditVersion only
 
 
+def test_google_policy_ruleset_matrix_and_isolation():
+    """Lock Google grouping, explicit QUIC policy, CN cache validation, and platform filtering."""
+    from unittest.mock import patch
+
+    from app.ruleset_sync import RulesetSyncer
+
+    with tempfile.TemporaryDirectory() as td:
+        store = ConfigStore(td)
+        (Path(td) / "personal-rules.yaml").write_text(
+            yaml.safe_dump({
+                "direct": [["DOMAIN-SUFFIX", "private.example"]],
+                "proxy": [["DOMAIN", "private-proxy.example"]],
+                "reject": [["DOMAIN", "private-reject.example"]],
+            }),
+            encoding="utf-8",
+        )
+        cfg = store.get_config()
+        cfg["site"]["google_quic_policy"] = "reject"
+        cfg["upstreams"] = [{"id": "u", "name": "U", "url": "https://example.invalid/u", "enabled": True}]
+        cfg["profiles"] = [
+            {
+                "id": "personal",
+                "name": "Personal",
+                "token": "tok-personal",
+                "include_upstreams": ["u"],
+                "include_personal_rules": True,
+            },
+            {
+                "id": "friends",
+                "name": "Friends",
+                "token": "tok-friends",
+                "include_upstreams": ["u"],
+                "include_personal_rules": False,
+            },
+        ]
+        store.save_config(cfg)
+        store.write_upstream_cache("u", {
+            "proxies": _synthetic_upstream_a()[:4],
+            "userinfo": {},
+            "updated_at": int(time.time()),
+            "last_status": "ok (direct)",
+        })
+        store.write_ruleset_cache("metacubex_cn_domain", {
+            "source_id": "metacubex_cn_domain",
+            "category": "cn",
+            "rules": [["DOMAIN-SUFFIX", "example.cn"], ["PROCESS-NAME", "ignored.process"]],
+            "updated_at": int(time.time()),
+            "last_status": "ok (test)",
+        })
+        store.write_ruleset_cache("metacubex_cn_ip", {
+            "source_id": "metacubex_cn_ip",
+            "category": "cn",
+            "rules": [["IP-CIDR", "1.0.0.0/8"], ["IP-CIDR6", "2001:db8::/32"]],
+            "updated_at": int(time.time()),
+            "last_status": "ok (test)",
+        })
+
+        personal = cfg["profiles"][0]
+        friends = cfg["profiles"][1]
+
+        # The new CN source format is normalized and unsupported process/package rules are omitted.
+        cidrs = parse_upstream_ruleset("1.0.1.0/24\n2001:db8::/32\nnot-an-ip\n", "cidr_list")
+        assert cidrs == [("IP-CIDR", "1.0.1.0/24"), ("IP-CIDR6", "2001:db8::/32")]
+        classical = parse_upstream_ruleset("PROCESS-NAME,GoogleChrome\nPACKAGE-NAME,com.google.android.gms\nDOMAIN-SUFFIX,example.cn\n", "classical")
+        assert classical == [("DOMAIN-SUFFIX", "example.cn")]
+
+        clash = yaml.safe_load(compile_clash_meta(store, personal)[0])
+        clash_rules = clash["rules"]
+        for domain in (
+            "google-analytics.com",
+            "adservice.google.com",
+            "googlesyndication.com",
+            "googletagmanager.com",
+            "fcm.googleapis.com",
+            "doubleclick.net",
+            "2mdn.net",
+            "admob.com",
+            "adsense.com",
+        ):
+            assert match_clash_domain(clash_rules, domain) == G_AI, domain
+        assert "DOMAIN-SUFFIX,example.cn,DIRECT" in clash_rules
+        assert "IP-CIDR,1.0.0.0/8,DIRECT,no-resolve" in clash_rules
+        assert match_clash_domain(clash_rules, "api.private.example") == "DIRECT"
+        assert match_clash_domain(clash_rules, "private-proxy.example") == G_MAIN
+        assert match_clash_domain(clash_rules, "private-reject.example") == "REJECT"
+        q_reject = [r for r in clash_rules if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)")]
+        assert q_reject and all(r.endswith(",REJECT") for r in q_reject)
+        assert not any(r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") for r in clash_rules)
+
+        sr_conf = compile_shadowrocket_conf(store, personal)
+        sf_conf, _ = compile_surfboard_conf(store, personal)
+        sb_doc = json.loads(compile_singbox_json(store, personal)[0])
+        assert "DOMAIN-SUFFIX,google-analytics.com,🤖 AI-GOOGLE" in sr_conf
+        assert "DOMAIN-SUFFIX,google-analytics.com,🤖 Google & AI (干净防送中)" in sf_conf
+        assert "DOMAIN-SUFFIX,example.cn,DIRECT" in sr_conf
+        assert "DOMAIN-SUFFIX,example.cn,DIRECT" in sf_conf
+        assert any(
+            r.get("network") == "udp" and r.get("action") == "reject"
+            for r in sb_doc["route"]["rules"]
+        )
+        sb_ai = [r for r in sb_doc["route"]["rules"] if r.get("outbound") == G_AI]
+        assert any("google-analytics.com" in r.get("domain_suffix", []) for r in sb_ai)
+        assert "DOMAIN-SUFFIX,google-analytics.com" in compile_shadowrocket_ruleset(personal, "ai-google", store=store)
+        assert "DOMAIN-SUFFIX,example.cn" in compile_shadowrocket_ruleset(personal, "direct", store=store)
+
+        # Shadowrocket YAML and URI output are node/data-only formats: no hidden route policy is emitted.
+        assert "rules" not in yaml.safe_load(compile_shadowrocket_yaml(store, personal)[0])
+        assert "google-analytics.com" not in compile_uri_list(store, personal)[0]
+
+        # Explicit proxy mode routes Google UDP/443 to the same AI group in every route-bearing compiler.
+        proxy_profile = {**personal, "google_quic_policy": "proxy"}
+        clash_proxy = yaml.safe_load(compile_clash_meta(store, proxy_profile)[0])["rules"]
+        assert any(r.endswith(f",{G_AI}") for r in clash_proxy if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)"))
+        sr_proxy = compile_shadowrocket_conf(store, proxy_profile)
+        sf_proxy, _ = compile_surfboard_conf(store, proxy_profile)
+        sb_proxy = json.loads(compile_singbox_json(store, proxy_profile)[0])
+        assert f"AND,((PROTOCOL,UDP),(DEST-PORT,443),(DOMAIN-KEYWORD,google)),🤖 AI-GOOGLE" in sr_proxy
+        assert f"AND,((PROTOCOL,UDP),(DEST-PORT,443),(DOMAIN-KEYWORD,google)),{G_AI}" in sf_proxy
+        sb_quic_proxy = next(r for r in sb_proxy["route"]["rules"] if r.get("network") == "udp")
+        assert sb_quic_proxy["action"] == "route" and sb_quic_proxy["outbound"] == G_AI
+
+        # The site-level switch applies to profiles without an override, while the legacy false flag still disables it.
+        store.update(lambda current: current["site"].update({"google_quic_policy": "proxy"}))
+        site_proxy = yaml.safe_load(compile_clash_meta(store, friends)[0])["rules"]
+        assert any(r.endswith(f",{G_AI}") for r in site_proxy if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)"))
+        legacy_allow = {**personal, "block_quic_udp443": False}
+        assert not any(r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)") for r in yaml.safe_load(compile_clash_meta(store, legacy_allow)[0])["rules"])
+        store.update(lambda current: current["site"].update({"google_quic_policy": "reject"}))
+
+        allow_profile = {**personal, "google_quic_policy": "allow"}
+        assert not any(r.startswith("AND,((NETWORK,UDP),(DST-PORT,443)") for r in yaml.safe_load(compile_clash_meta(store, allow_profile)[0])["rules"])
+        assert not any(r.get("network") == "udp" for r in json.loads(compile_singbox_json(store, allow_profile)[0])["route"]["rules"])
+
+        # Friends never receive personal overlay data, across every full compiler.
+        friend_outputs = [
+            compile_clash_meta(store, friends)[0],
+            compile_shadowrocket_conf(store, friends),
+            compile_surfboard_conf(store, friends)[0],
+            compile_singbox_json(store, friends)[0],
+        ]
+        for private_value in ("private.example", "private-proxy.example", "private-reject.example"):
+            assert all(private_value not in text for text in friend_outputs), private_value
+
+        # A bad upstream response must preserve the last-known-good CN cache.
+        old = store.read_ruleset_cache("metacubex_cn_ip")
+
+        class _BadResponse:
+            status_code = 200
+            text = "<html>404 Not Found</html>"
+
+        with patch("app.ruleset_sync.requests.get", return_value=_BadResponse()):
+            result = RulesetSyncer(store).sync_one("metacubex_cn_ip")
+        assert result["ok"] is False and result["stale_count"] == len(old["rules"])
+        after = store.read_ruleset_cache("metacubex_cn_ip")
+        assert after["rules"] == old["rules"] and after["last_status"] == "stale_error"
+
+
+def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
+    """Verify PR #3 enhancements: CN 200k limit + mobile OOM guard, Surfboard REJECT (zero REJECT-NO-DROP),
+    anti-fraud DIRECT bypass, compact node naming, self_hosted + AnyTLS relay chaining, and serial ECS benchmark."""
+    import threading
+    from http.server import ThreadingHTTPServer
+    from unittest.mock import MagicMock, patch
+    import requests
+
+    from app.compilers import (
+        G_RELAY_ANYTLS,
+        _decorate_node_name,
+        classify_nodes,
+        collect_profile_nodes,
+    )
+    from app.node_auditor import NodeAuditor, _compute_scores, _measure_cf_download, _query_ip_purity_batch
+    from app.ruleset_sync import (
+        MAX_INLINE_CN_RULES,
+        MAX_RULESET_ENTRIES,
+        get_merged_cn_rules,
+        validate_upstream_ruleset,
+    )
+    from app.server import SmartRouteServer, make_handler
+
+    # 1. Ruleset 200k capacity (handles real 110k+ MetaCubeX geosite/cn.list) & upper cap
+    assert MAX_RULESET_ENTRIES >= 200_000
+    validate_upstream_ruleset([("DOMAIN-SUFFIX", f"d{i}.cn") for i in range(115_000)], {"format": "domain_list"})
+    try:
+        validate_upstream_ruleset([("DOMAIN-SUFFIX", "a.cn")] * (MAX_RULESET_ENTRIES + 1), {"format": "domain_list"})
+        raise AssertionError("Expected ValueError above MAX_RULESET_ENTRIES")
+    except ValueError:
+        pass
+
+    # 2. Compact naming format & length guard & UR- preservation for Shadowrocket regexes
+    fr_aud = {"status": "clean", "region": "FR", "city": "Gravelines", "speed_mbps": 82.0, "purity_score": 76}
+    assert _decorate_node_name("🇫🇷 SelfHosted-FR", fr_aud, True, True, "emoji", name_style="compact") == "✅ 🇫🇷 FR · Gravelines · 82Mbps · P76"
+    us_aud = {"status": "clean", "region": "US", "city": "San Jose", "speed_mbps": 45.2, "purity_score": 82}
+    us_compact = _decorate_node_name("[AnyTLS]🇺🇸 US 01ᴬ", us_aud, True, True, "emoji", name_style="compact")
+    assert us_compact == "✅ 🇺🇸 US · SanJose · 45Mbps · P82"
+    assert re.search(r"^✅(?!.*UR-).*(US|美国)", us_compact)
+    ur_aud = {"status": "clean", "region": "US", "city": "Austin", "speed_mbps": 44.0, "purity_score": 98}
+    ur_compact = _decorate_node_name("🇺🇸 UR-US-ATT-Austin", ur_aud, True, True, "emoji", name_style="compact")
+    assert ur_compact == "✅ 🇺🇸 US · UR-Austin · 44Mbps · P98"
+    assert not re.search(r"^✅(?!.*UR-).*(US|美国)", ur_compact)
+    assert re.search(r"(UR-|家宽)", ur_compact)
+    # Long city + ASCII badge drops Pxx when total length would exceed 42 chars
+    long_city_aud = {"status": "clean", "region": "FR", "city": "VeryLongCityName1234", "speed_mbps": 125.0, "purity_score": 82}
+    long_compact = _decorate_node_name("🇫🇷 FR-Node", long_city_aud, True, True, "ascii", name_style="compact")
+    assert len(long_compact) <= 42
+
+    # 3. Self-hosted datacenter purity honesty vs residential UR
+    sh_score = _compute_scores({
+        "name": "🇫🇷 SelfHosted-FR",
+        "status": "clean",
+        "is_custom": True,
+        "custom_group": "self_hosted",
+        "is_hosting": True,
+        "is_proxy": False,
+        "gemini_status": 200,
+        "latency_ms": 220,
+        "download_mbps": 80.0,
+        "upload_mbps": 12.0,
+    })
+    assert sh_score["purity_score"] == 82, f"Expected datacenter purity 82, got {sh_score['purity_score']}"
+
+    # 4. ip-api.com/batch city capture & steady-state download measurement
+    class _FakeIpApiResp:
+        status_code = 200
+        def json(self):
+            return [{
+                "status": "success",
+                "query": "198.51.100.77",
+                "countryCode": "FR",
+                "city": "Gravelines",
+                "isp": "OVH SAS",
+                "org": "OVH",
+                "as": "AS16276 OVH SAS",
+                "mobile": False,
+                "proxy": False,
+                "hosting": True,
+            }]
+
+    with patch("app.node_auditor.requests.post", return_value=_FakeIpApiResp()):
+        ip_res = _query_ip_purity_batch(["198.51.100.77"])
+    assert ip_res["198.51.100.77"]["city"] == "Gravelines"
+
+    class _FakeStreamResp:
+        status_code = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def iter_content(self, chunk_size=65536):
+            # 1 slow-start chunk, then 8 steady-state chunks of 256KB each (2MB in 0.8s -> 20 Mbps)
+            yield b"a" * 65536
+            for _ in range(8):
+                yield b"b" * 262144
+
+    # SR-PR3-05: Fast node finishing in 0.95s (ramp at 0.50s, post-ramp 0.45s) still triggers steady-state calculation
+    mono_vals = iter([0.0, 0.50, 0.56, 0.62, 0.68, 0.74, 0.80, 0.86, 0.90, 0.95, 0.95])
+    with patch("app.node_auditor.requests.get", return_value=_FakeStreamResp()), \
+         patch("app.node_auditor.time.monotonic", side_effect=lambda: next(mono_vals)):
+        sp_steady = _measure_cf_download({"http": "http://127.0.0.1:1"}, 10_000_000, max_secs=4.5, retries=1, steady_state=True)
+    assert sp_steady == round((8 * 262144 * 8.0) / (0.45 * 1_000_000.0), 2), f"Unexpected steady speed: {sp_steady}"
+
+    # 5. Full end-to-end: OOM guard, anti-fraud DIRECT bypass, Surfboard REJECT, self_hosted + AnyTLS relay, HTTP endpoints
+    with tempfile.TemporaryDirectory() as td:
+        app = SmartRouteServer(data_dir=td, public_prefix="")
+        store = app.store
+        cfg = store.get_config()
+        cfg["site"]["admin_token"] = "adm-pr3-test"
+        cfg["site"]["public_base_url"] = "https://hub.example.internal/sr"
+        assert cfg["site"]["speed_test_concurrency"] == 1
+        cfg["upstreams"] = [
+            {"id": "up_a", "name": "UpA", "url": "https://example.invalid/a", "enabled": True},
+            {"id": "up_b", "name": "UpB", "url": "https://example.invalid/b", "enabled": True},
+        ]
+        cfg["custom_proxies"] = [
+            {
+                "id": "sh-fr",
+                "name": "🇫🇷 SelfHosted-FR-Reality",
+                "enabled": True,
+                "group": "self_hosted",
+                "use_relay": True,
+                "relay_filter": "anytls",
+                "proxy": {
+                    "name": "🇫🇷 SelfHosted-FR-Reality",
+                    "type": "vless",
+                    "server": "198.51.100.77",
+                    "port": 26407,
+                    "uuid": "00000000-0000-4000-8000-000000000099",
+                    "network": "tcp",
+                    "tls": True,
+                    "udp": True,
+                    "flow": "xtls-rprx-vision",
+                    "servername": "www.apple.com",
+                    "client-fingerprint": "chrome",
+                    "reality-opts": {
+                        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+                        "short-id": "fe300874",
+                        "support-x25519mlkem768": True,
+                    },
+                },
+            },
+            {
+                "id": "ur-us",
+                "name": "🇺🇸 UR-US-ATT-Austin",
+                "enabled": True,
+                "group": "ur_residential",
+                "use_relay": True,
+                "proxy": {
+                    "name": "🇺🇸 UR-US-ATT-Austin",
+                    "type": "http",
+                    "server": "us-res.proxy.example",
+                    "port": 7131,
+                    "tls": True,
+                    "sni": "us-res.proxy.example",
+                },
+            },
+        ]
+        cfg["profiles"] = [
+            {
+                "id": "personal",
+                "name": "Personal",
+                "token": "tok-pr3-personal",
+                "include_upstreams": ["up_a", "up_b"],
+                "include_custom_groups": ["ur_residential", "self_hosted"],
+                "include_personal_rules": True,
+                "direct_bypass_domains": ["my-vps-billing.example"],
+            },
+            {
+                "id": "friends",
+                "name": "Friends",
+                "token": "tok-pr3-friends",
+                "include_upstreams": ["up_a", "up_b"],
+                "include_custom_groups": ["ur_residential"],
+                "include_personal_rules": False,
+            },
+        ]
+        store.save_config(cfg)
+        store.write_upstream_cache("up_a", {"proxies": _synthetic_upstream_a(), "userinfo": {}, "updated_at": int(time.time())})
+        store.write_upstream_cache("up_b", {"proxies": _synthetic_upstream_b(), "userinfo": {}, "updated_at": int(time.time())})
+
+        # Write a large CN ruleset exceeding MAX_INLINE_CN_RULES (1,200 domains + 600 CIDRs)
+        big_cn_domains = [["DOMAIN-SUFFIX", f"cn-site-{i}.example.cn"] for i in range(1200)]
+        big_cn_ips = [["IP-CIDR", f"203.0.{i // 256}.{i % 256}/32"] for i in range(600)]
+        store.write_ruleset_cache("metacubex_cn_domain", {"source_id": "metacubex_cn_domain", "category": "cn", "rules": big_cn_domains, "updated_at": int(time.time()), "last_status": "ok"})
+        store.write_ruleset_cache("metacubex_cn_ip", {"source_id": "metacubex_cn_ip", "category": "cn", "rules": big_cn_ips, "updated_at": int(time.time()), "last_status": "ok"})
+        assert len(get_merged_cn_rules(store)) == 1800
+        assert get_merged_cn_rules(store, max_inline=MAX_INLINE_CN_RULES) == []
+
+        # Write audit with city + speeds for AnyTLS HK vs SG vs self-hosted FR
+        store.write_node_audit({
+            "version_id": "v-pr3-1",
+            "updated_at": int(time.time()),
+            "summary": {"total": 4, "clean": 3, "poisoned": 1, "abnormal": 0},
+            "nodes": {
+                "🇫🇷 SelfHosted-FR-Reality": _compute_scores({"name": "🇫🇷 SelfHosted-FR-Reality", "status": "clean", "region": "FR", "city": "Gravelines", "google_country": "France", "is_custom": True, "custom_group": "self_hosted", "is_hosting": True, "gemini_status": 200, "latency_ms": 320, "download_mbps": 82.0, "upload_mbps": 0.0}),
+                "[AnyTLS]🇭🇰 HK 01ᴬ": _compute_scores({"name": "[AnyTLS]🇭🇰 HK 01ᴬ", "status": "poisoned", "region": "HK", "city": "Hong Kong", "google_country": "Hong Kong", "latency_ms": 45, "download_mbps": 75.0, "upload_mbps": 0.0}),
+                "[AnyTLS]🇸🇬 SG 01ᴬ": _compute_scores({"name": "[AnyTLS]🇸🇬 SG 01ᴬ", "status": "clean", "region": "SG", "city": "Singapore", "google_country": "Singapore", "latency_ms": 85, "download_mbps": 60.0, "upload_mbps": 0.0}),
+                "[AnyTLS]🇺🇸 US 01ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 01ᴬ", "status": "clean", "region": "US", "city": "San Jose", "google_country": "United States", "latency_ms": 160, "download_mbps": 50.0, "upload_mbps": 0.0}),
+            },
+        })
+
+        pers = cfg["profiles"][0]
+        frnd = cfg["profiles"][1]
+
+        # Clash Meta checks
+        c_txt, _ = compile_clash_meta(store, pers)
+        c_doc = yaml.safe_load(c_txt)
+        c_grps = {g["name"]: g for g in c_doc["proxy-groups"]}
+        c_proxies = {p["name"]: p for p in c_doc["proxies"]}
+        fr_disp = "✅ 🇫🇷 SelfHosted-FR-Reality · 82Mbps"
+        assert fr_disp in c_proxies
+        assert c_proxies[fr_disp].get("dialer-proxy") == G_RELAY_ANYTLS
+        assert c_proxies[fr_disp]["reality-opts"].get("support-x25519mlkem768") is True
+        assert G_RELAY_ANYTLS in c_grps and c_grps[G_RELAY_ANYTLS]["type"] == "fallback"
+        # AnyTLS relay group prioritizes HK AnyTLS first and contains ONLY AnyTLS nodes (zero Liangxin trojan/vless/ss!)
+        assert c_grps[G_RELAY_ANYTLS]["proxies"][0].startswith("🔴CN [AnyTLS]🇭🇰 HK")
+        assert all("[AnyTLS]" in m for m in c_grps[G_RELAY_ANYTLS]["proxies"])
+        # Self-hosted FR is grouped in 🇫🇷 法国节点, NOT in 🏠 家宽专线 (UR)
+        assert "🇫🇷 法国节点" in c_grps and fr_disp in c_grps["🇫🇷 法国节点"]["proxies"]
+        assert fr_disp not in c_grps[G_UR]["proxies"]
+
+        # Anti-fraud DIRECT bypass rules & OOM guard
+        rules = c_doc["rules"]
+        for direct_dom in ("dmit.io", "www.dmit.io", "bwh81.net", "bwh88.net", "bwh89.net", "kiwivm.64clouds.com", "racknerd.com", "greencloudvps.com", "my-vps-billing.example"):
+            assert match_clash_domain(rules, direct_dom) == "DIRECT", f"{direct_dom} must route DIRECT"
+        for blocked_dom in ("bandwagonhost.com", "cloudcone.com"):
+            assert match_clash_domain(rules, blocked_dom) == G_MAIN, f"GFW-blocked {blocked_dom} must NOT route DIRECT"
+        assert match_clash_domain(rules, "google.com") == G_AI
+        assert "DOMAIN-SUFFIX,cn-site-0.example.cn,DIRECT" not in rules, "Large CN cache must NOT bloat inline rules"
+
+        # Friends isolation: zero self_hosted node, zero personal profile direct_bypass_domains
+        f_txt, _ = compile_clash_meta(store, frnd)
+        assert "SelfHosted-FR-Reality" not in f_txt
+        assert "my-vps-billing.example" not in f_txt
+        assert G_RELAY_ANYTLS not in f_txt
+
+        # Surfboard: zero REJECT-NO-DROP, valid REJECT, anti-fraud DIRECT, zero OOM CN bloat
+        sf_txt, _ = compile_surfboard_conf(store, pers, base_url="https://hub.example.internal/sr")
+        assert "REJECT-NO-DROP" not in sf_txt
+        assert "AND,((PROTOCOL,UDP),(DEST-PORT,443),(DOMAIN-KEYWORD,google)),REJECT" in sf_txt
+        assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sf_txt
+        assert "cn-site-0.example.cn" not in sf_txt
+
+        # Shadowrocket YAML & Conf: explicit upstream AnyTLS members in 🔗 ANYTLS 链式前置 (zero self-loop in raw & compact!)
+        sr_yaml = yaml.safe_load(compile_shadowrocket_yaml(store, pers, relay_mode="group")[0])
+        sr_fr = next(p for p in sr_yaml["proxies"] if "SelfHosted-FR-Reality" in p["name"])
+        assert sr_fr.get("dialer-proxy") == "🔗 ANYTLS 链式前置"
+        sr_conf = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr")
+        sr_anytls_line = next(ln for ln in sr_conf.splitlines() if ln.startswith("🔗 ANYTLS 链式前置 = fallback,"))
+        assert "policy-regex-filter" not in sr_anytls_line
+        assert "SelfHosted-FR-Reality" not in sr_anytls_line and "UR-" not in sr_anytls_line
+        assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sr_conf
+        assert "cn-site-0.example.cn" not in sr_conf
+
+        # SR-PR3-01: Shadowrocket compact mode must NEVER self-loop or produce 0-node SR_US_INFI / SR_REG!
+        pers_compact = {**pers, "node_name_style": "compact"}
+        sr_conf_comp = compile_shadowrocket_conf(store, pers_compact, base_url="https://hub.example.internal/sr")
+        sr_anytls_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("🔗 ANYTLS 链式前置 = fallback,"))
+        assert "policy-regex-filter" not in sr_anytls_comp
+        assert "UR-" not in sr_anytls_comp and "Gravelines" not in sr_anytls_comp
+        assert "HongKong" in sr_anytls_comp
+        sr_us_infi_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("🇺🇸 美国-INFI = url-test,"))
+        sr_reg_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("⚡ 日常高速 · 自动 = url-test,"))
+        assert "policy-regex-filter" not in sr_us_infi_comp and "SanJose" in sr_us_infi_comp
+        assert "policy-regex-filter" not in sr_reg_comp and "HongKong" in sr_reg_comp
+
+        # SR-PR3-02: Shadowrocket remote rulesets mode orders ai-google -> direct-bypass -> proxy -> direct (no duplicate personal-direct)
+        sr_conf_remote = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr", use_remote_rulesets=True)
+        sr_rem_lines = sr_conf_remote.splitlines()
+        idx_ai_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/ai-google.list," in l)
+        idx_db_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/direct-bypass.list,DIRECT" in l)
+        idx_px_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/proxy.list," in l)
+        idx_dr_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/direct.list,DIRECT" in l)
+        assert idx_ai_rs < idx_db_rs < idx_px_rs < idx_dr_rs
+
+        # SR-PR3-04: Surfboard exposes self_hosted (Trojan/SS) & dynamic country groups in main/AI selectors
+        cfg_sf = store.get_config()
+        cfg_sf["custom_proxies"].append({
+            "id": "sh-fr-trojan",
+            "name": "🇫🇷 SelfHosted-FR-Trojan",
+            "enabled": True,
+            "group": "self_hosted",
+            "use_relay": False,
+            "proxy": {"name": "🇫🇷 SelfHosted-FR-Trojan", "type": "trojan", "server": "198.51.100.78", "port": 443, "password": "pw", "sni": "fr.example"},
+        })
+        store.save_config(cfg_sf)
+        sf_txt2, _ = compile_surfboard_conf(store, pers, base_url="https://hub.example.internal/sr")
+        sf_main_ln = next(l for l in sf_txt2.splitlines() if l.startswith(f"{G_MAIN} = select,"))
+        sf_ai_ln = next(l for l in sf_txt2.splitlines() if l.startswith(f"{G_AI} = select,"))
+        assert "🇫🇷 SelfHosted-FR-Trojan" in sf_main_ln and "🇫🇷 法国节点" in sf_main_ln
+        assert "🇫🇷 SelfHosted-FR-Trojan" in sf_ai_ln and "🇫🇷 法国节点" in sf_ai_ln
+        # Restore config without extra trojan node
+        store.save_config(cfg)
+
+        # Sing-box JSON: concrete AnyTLS HK leaf detour + dns_direct bypass + zero OOM bloat + no Mihomo-only key
+        sb_doc = json.loads(compile_singbox_json(store, pers, base_url="https://hub.example.internal/sr", sb_v14=True)[0])
+        sb_obs = {o["tag"]: o for o in sb_doc["outbounds"]}
+        assert sb_obs[fr_disp]["detour"].startswith("🔴CN [AnyTLS]🇭🇰 HK")
+        assert sb_obs[sb_obs[fr_disp]["detour"]]["type"] == "anytls"
+        assert "support-x25519mlkem768" not in json.dumps(sb_obs[fr_disp])
+        assert any("dmit.io" in r.get("domain_suffix", []) for r in sb_doc["dns"]["rules"] if r.get("server") == "dns_direct")
+        assert "cn-site-0.example.cn" not in json.dumps(sb_doc)
+
+        # Compact classification parity
+        comp_nodes, _ = collect_profile_nodes(store, {**pers, "node_name_style": "compact"})
+        comp_cls = classify_nodes(comp_nodes, store.read_node_audit())
+        assert comp_cls["anytls_relay"] and comp_cls["anytls_relay"][0].startswith("🔴CN 🇭🇰 HK · HongKong")
+        assert any(gname == "🇫🇷 法国节点" for _, gname, _, _ in comp_cls["dynamic_countries"])
+
+        # Live HTTP checks: ?name_style=compact + dedicated /rules/cn-domain.list & /rules/cn-ip.list
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            r_comp = requests.get(f"{base}/sub/tok-pr3-personal/karing.yaml?name_style=compact", timeout=5)
+            assert r_comp.status_code == 200
+            comp_names = [p["name"] for p in yaml.safe_load(r_comp.text)["proxies"]]
+            assert "✅ 🇫🇷 FR · Gravelines · 82Mbps · P82" in comp_names
+            assert "✅ 🇺🇸 US · SanJose · 50Mbps · P76" in comp_names
+
+            r_cnd = requests.get(f"{base}/sub/tok-pr3-personal/rules/cn-domain.list", timeout=5)
+            assert r_cnd.status_code == 200 and "DOMAIN-SUFFIX,cn-site-0.example.cn" in r_cnd.text
+            assert len([ln for ln in r_cnd.text.splitlines() if ln.startswith("DOMAIN-SUFFIX,")]) == 1200
+
+            r_cni = requests.get(f"{base}/sub/tok-pr3-personal/rules/cn-ip.list", timeout=5)
+            assert r_cni.status_code == 200 and "IP-CIDR,203.0.0.0/32,no-resolve" in r_cni.text
+            assert len([ln for ln in r_cni.text.splitlines() if ln.startswith("IP-CIDR,")]) == 600
+
+            r_db = requests.get(f"{base}/sub/tok-pr3-personal/rules/direct-bypass.list", timeout=5)
+            assert r_db.status_code == 200 and "DOMAIN-SUFFIX,dmit.io" in r_db.text and "DOMAIN-SUFFIX,my-vps-billing.example" in r_db.text
+
+            r_dir = requests.get(f"{base}/sub/tok-pr3-personal/rules/direct.list", timeout=5)
+            assert r_dir.status_code == 200 and "DOMAIN-SUFFIX,baidu.com" in r_dir.text and "cn-site-0.example.cn" not in r_dir.text
+            assert "DOMAIN-SUFFIX,aliyun.com" not in r_dir.text  # personal-direct is not duplicated in direct.list
+
+            r_set = requests.post(
+                f"{base}/api/audit/settings",
+                headers={"X-Admin-Token": "adm-pr3-test"},
+                json={"audit_interval_hours": 8, "speed_test_concurrency": 1},
+                timeout=5,
+            )
+            assert r_set.status_code == 200 and r_set.json()["speed_test_concurrency"] == 1
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 6. NodeAuditor serial speed_test_concurrency=1 & AUDIT-RELAY-ANYTLS config check
+        active_sp = {"cur": 0, "max": 0}
+        sp_lock = threading.Lock()
+        captured_mihomo_cfg = {}
+
+        def _fake_cf_dl(px, size_bytes, max_secs, retries=2, steady_state=False):
+            with sp_lock:
+                active_sp["cur"] += 1
+                active_sp["max"] = max(active_sp["max"], active_sp["cur"])
+            time.sleep(0.01)
+            with sp_lock:
+                active_sp["cur"] -= 1
+            return 40.0
+
+        def _fake_popen(cmd, **kwargs):
+            cfg_file = Path(cmd[cmd.index("-f") + 1])
+            captured_mihomo_cfg["doc"] = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+            p = MagicMock()
+            p.poll.return_value = None
+            return p
+
+        auditor = NodeAuditor(store)
+        with patch("app.node_auditor.find_mihomo_binary", return_value="/usr/bin/true"), \
+             patch("app.node_auditor.subprocess.Popen", side_effect=_fake_popen), \
+             patch("app.node_auditor.time.sleep", return_value=None), \
+             patch("app.node_auditor._probe_google_terms", return_value=("clean", False, "United States")), \
+             patch("app.node_auditor._probe_top12_services", return_value={"google": {"ok": True, "detail": "United States"}}), \
+             patch("app.node_auditor._query_ip_purity_batch", return_value={}), \
+             patch("app.node_auditor._measure_cf_download", side_effect=_fake_cf_dl), \
+             patch("app.node_auditor._measure_cf_upload", return_value=15.0), \
+             patch("app.node_auditor.requests.get", side_effect=requests.ConnectionError("skip rtt")):
+            res_aud = auditor.run_audit(trigger_reason="test-serial")
+        assert res_aud["ok"] is True
+        assert active_sp["max"] == 1, f"Expected strictly serial speed test (max=1), observed max={active_sp['max']}"
+        aud_doc = captured_mihomo_cfg["doc"]
+        aud_groups = {g["name"]: g for g in aud_doc["proxy-groups"]}
+        assert "AUDIT-RELAY-ANYTLS" in aud_groups and aud_groups["AUDIT-RELAY-ANYTLS"]["proxies"][0].startswith("[AnyTLS]🇭🇰 HK")
+        aud_fr = next(p for p in aud_doc["proxies"] if p["name"] == "🇫🇷 SelfHosted-FR-Reality")
+        assert aud_fr.get("dialer-proxy") == "AUDIT-RELAY-ANYTLS"
+
+
 if __name__ == "__main__":
     run_tests()
     test_dynamic_country_auto_grouping_and_removal()
@@ -1252,4 +1802,6 @@ if __name__ == "__main__":
     test_http_server_karing_ua_auth_versions_and_log_redaction()
     test_karing_badge_unicode_length_and_upstream_callback()
     test_round2_fixes_and_antigfw_hardening()
+    test_google_policy_ruleset_matrix_and_isolation()
+    test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit()
     print("ALL V2.2.0 EXTENDED TESTS PASSED!")
