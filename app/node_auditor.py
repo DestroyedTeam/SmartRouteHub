@@ -123,6 +123,65 @@ def _compute_scores(entry: dict) -> dict:
     return entry
 
 
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def _pre_resolve_proxy_hosts(nodes: list[dict], relay_proxy: str = "") -> dict[str, str]:
+    """Pre-resolve unique non-IP proxy server hostnames into Mihomo `hosts` (`use-hosts: true`).
+
+    Cloudflare/ISP split-horizon domains (e.g. `cfyes.*`) can return empty `NOERROR []` to
+    wire-format DoH queries originating from datacenter ECS IPs, while DNSPod JSON `/resolve`
+    (or Cloudflare DoH via relay) returns valid reachable IPv4 addresses.
+    """
+    hosts = sorted({
+        str(n.get("server") or "").strip().lower()
+        for n in nodes
+        if str(n.get("server") or "").strip()
+        and not _IPV4_RE.match(str(n.get("server") or "").strip())
+        and ":" not in str(n.get("server") or "")
+    })
+    if not hosts:
+        return {}
+
+    proxies_arg = {"http": relay_proxy, "https": relay_proxy} if relay_proxy else None
+
+    def _resolve_one(host: str) -> tuple[str, str]:
+        # 1. DNSPod JSON API (returns ISP-reachable A records even from datacenter ECS)
+        try:
+            r = requests.get(f"https://120.53.53.53/resolve?name={host}&type=A", timeout=4)
+            if r.status_code == 200:
+                ans = r.json().get("Answer") or []
+                for rec in ans:
+                    if rec.get("type") == 1 and _IPV4_RE.match(str(rec.get("data") or "")):
+                        return host, str(rec["data"])
+        except Exception:
+            pass
+        # 2. Cloudflare JSON DoH via relay fallback
+        if proxies_arg:
+            try:
+                r = requests.get(
+                    f"https://1.1.1.1/dns-query?name={host}&type=A",
+                    headers={"Accept": "application/dns-json"},
+                    proxies=proxies_arg,
+                    timeout=5,
+                )
+                if r.status_code == 200:
+                    ans = r.json().get("Answer") or []
+                    for rec in ans:
+                        if rec.get("type") == 1 and _IPV4_RE.match(str(rec.get("data") or "")):
+                            return host, str(rec["data"])
+            except Exception:
+                pass
+        return host, ""
+
+    out: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(hosts))) as ex:
+        for h, ip in ex.map(_resolve_one, hosts):
+            if ip:
+                out[h] = ip
+    return out
+
+
 def _query_ip_purity_batch(ips: list[str], relay_proxy: str = "") -> dict[str, dict]:
     """Batch query unique IPv4 exit IPs via ip-api.com/batch (1 HTTP call, zero API key)."""
     uniq_ips = sorted({ip for ip in ips if ip and ip != "-" and ":" not in ip})
@@ -640,21 +699,27 @@ class NodeAuditor:
                 port_map[cp["name"]] = pt
                 meta_map[cp["name"]] = meta
 
+            cfg_boot = self.store.get_config()
+            relay_url_boot = cfg_boot.get("site", {}).get("relay_proxy", "").strip()
+            pre_hosts = _pre_resolve_proxy_hosts(proxies_clean, relay_proxy=relay_url_boot)
+
             mihomo_cfg = {
                 "mode": "rule",
                 "log-level": "silent",
                 "ipv6": False,
                 "unified-delay": True,
                 "tcp-concurrent": True,
+                **({"hosts": pre_hosts} if pre_hosts else {}),
                 "dns": {
                     "enable": True,
                     "ipv6": False,
+                    "use-hosts": True,
                     "enhanced-mode": "redir-host",
-                    # Use DNSPod DoH exclusively for proxy-server-nameserver so Alibaba Cloud ECS's 1ms 223.5.5.5
-                    # cannot win the DNS race with empty NOERROR on Cloudflare/CDN upstream hostnames (e.g. cfyes.*).
+                    # Use DNSPod primary + secondary DoH for proxy-server-nameserver (plus pre-resolved hosts)
+                    # so Alibaba Cloud ECS's 1ms 223.5.5.5 cannot win DNS races with empty NOERROR.
                     "default-nameserver": ["119.29.29.29", "223.5.5.5"],
-                    "proxy-server-nameserver": ["https://120.53.53.53/dns-query"],
-                    "nameserver": ["https://120.53.53.53/dns-query", "https://223.5.5.5/dns-query"],
+                    "proxy-server-nameserver": ["https://120.53.53.53/dns-query", "https://1.12.12.12/dns-query"],
+                    "nameserver": ["https://120.53.53.53/dns-query", "https://1.12.12.12/dns-query", "https://223.5.5.5/dns-query"],
                 },
                 "proxies": proxies_clean,
                 "proxy-groups": [
@@ -785,18 +850,19 @@ class NodeAuditor:
                 if rtts:
                     target_entry["latency_ms"] = int(round(sum(rtts) / len(rtts)))
                     target_entry["jitter_ms"] = int(round(statistics.pstdev(rtts))) if len(rtts) >= 2 else 0
-                st, cap, gc = _probe_google_terms(px, retries=2)
+                st, cap, gc = _probe_google_terms(px, retries=1)
                 target_entry["status"] = st
                 target_entry["google_captcha"] = cap
                 target_entry["google_country"] = gc
-                target_entry["services"] = _probe_top12_services(px, target_entry)
-                if not target_entry["exit_ip"]:
-                    try:
-                        rip = requests.get("https://api.ipify.org", proxies=px, timeout=5)
-                        if rip.status_code == 200 and rip.text.strip():
-                            target_entry["exit_ip"] = rip.text.strip()[:45]
-                    except Exception:
-                        pass
+                if st != "abnormal" or rtts:
+                    target_entry["services"] = _probe_top12_services(px, target_entry)
+                    if not target_entry["exit_ip"]:
+                        try:
+                            rip = requests.get("https://api.ipify.org", proxies=px, timeout=5)
+                            if rip.status_code == 200 and rip.text.strip():
+                                target_entry["exit_ip"] = rip.text.strip()[:45]
+                        except Exception:
+                            pass
                 target_entry["region"] = _detect_region(target_entry["name"], target_entry["google_country"])
                 target_entry["checked_at"] = int(time.time())
 

@@ -1821,7 +1821,8 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         ar_proxies = aud_groups["AUDIT-RELAY"]["proxies"]
         assert ar_proxies[0].startswith("[AnyTLS]🇭🇰 HK") and ar_proxies[-1] == "DIRECT"
         assert not any("BGP|CUCM" in m for m in ar_proxies)
-        assert aud_doc["dns"]["proxy-server-nameserver"] == ["https://120.53.53.53/dns-query"]
+        assert aud_doc["dns"]["proxy-server-nameserver"] == ["https://120.53.53.53/dns-query", "https://1.12.12.12/dns-query"]
+        assert aud_doc["dns"]["use-hosts"] is True
         aud_fr = next(p for p in aud_doc["proxies"] if p["name"] == "🇫🇷 SelfHosted-FR-Reality")
         aud_ur = next(p for p in aud_doc["proxies"] if p["name"] == "🇺🇸 UR-US-ATT-Austin")
         assert aud_fr.get("dialer-proxy") == "AUDIT-RELAY" and aud_ur.get("dialer-proxy") == "AUDIT-RELAY"
@@ -1855,6 +1856,17 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["status"] == "clean"
         assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["retry_count"] == 2
         assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["download_mbps"] > 0
+
+        # 8. v2.3.2: _pre_resolve_proxy_hosts injects hosts map & Web UI maps retry_abnormal
+        from app.node_auditor import _pre_resolve_proxy_hosts
+        class _FakeDnsResp:
+            status_code = 200
+            def json(self):
+                return {"Status": 0, "Answer": [{"type": 1, "data": "198.51.100.88"}]}
+        with patch("app.node_auditor.requests.get", return_value=_FakeDnsResp()):
+            hmap = _pre_resolve_proxy_hosts([{"server": "cfyes.example.invalid"}, {"server": "198.51.100.1"}])
+        assert hmap == {"cfyes.example.invalid": "198.51.100.88"}
+        assert "retry_abnormal:" in render_web_ui("")
 
 
 if __name__ == "__main__":

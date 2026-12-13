@@ -2,6 +2,12 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.3.2] - 2026-12-13
+
+### Fixed
+- **ECS Split-Horizon Upstream DNS Pre-Resolution (`app/node_auditor.py`)**: Added `_pre_resolve_proxy_hosts` to pre-resolve unique upstream proxy hostnames via DNSPod JSON DoH (`120.53.53.53/resolve`, with Cloudflare `1.1.1.1/dns-query` relay fallback) and inject them into the ephemeral auditor's `hosts:` (`dns.use-hosts: true`). Fixes Alibaba Cloud ECS datacenter IPs receiving empty `NOERROR []` on split-horizon ISP-preferred domains (`cfyes.*`) so all 6 affected nodes are audited and benchmarked accurately instead of false `⚠️ 0 Mbps`.
+- **Stage 1.5 Recovery Efficiency & DNSPod Secondary DoH (`app/node_auditor.py`, `app/web_ui.py`)**: Added DNSPod secondary DoH (`https://1.12.12.12/dns-query`) alongside `120.53.53.53`, fast-failed unreachable dead nodes during Stage 1.5 backoff rounds to cut audit latency, and added Chinese stage label for `retry_abnormal` in the Web UI progress bar.
+
 ## [2.3.1] - 2026-12-13
 
 ### Fixed
