@@ -1501,11 +1501,12 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
             for _ in range(8):
                 yield b"b" * 262144
 
-    mono_vals = iter([0.0, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.5])
+    # SR-PR3-05: Fast node finishing in 0.95s (ramp at 0.50s, post-ramp 0.45s) still triggers steady-state calculation
+    mono_vals = iter([0.0, 0.50, 0.56, 0.62, 0.68, 0.74, 0.80, 0.86, 0.90, 0.95, 0.95])
     with patch("app.node_auditor.requests.get", return_value=_FakeStreamResp()), \
          patch("app.node_auditor.time.monotonic", side_effect=lambda: next(mono_vals)):
         sp_steady = _measure_cf_download({"http": "http://127.0.0.1:1"}, 10_000_000, max_secs=4.5, retries=1, steady_state=True)
-    assert sp_steady == round((8 * 262144 * 8.0) / (0.8 * 1_000_000.0), 2), f"Unexpected steady speed: {sp_steady}"
+    assert sp_steady == round((8 * 262144 * 8.0) / (0.45 * 1_000_000.0), 2), f"Unexpected steady speed: {sp_steady}"
 
     # 5. Full end-to-end: OOM guard, anti-fraud DIRECT bypass, Surfboard REJECT, self_hosted + AnyTLS relay, HTTP endpoints
     with tempfile.TemporaryDirectory() as td:
@@ -1648,14 +1649,56 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sf_txt
         assert "cn-site-0.example.cn" not in sf_txt
 
-        # Shadowrocket YAML & Conf: uppercase-only 🔗 ANYTLS 链式前置, zero OOM bloat
+        # Shadowrocket YAML & Conf: explicit upstream AnyTLS members in 🔗 ANYTLS 链式前置 (zero self-loop in raw & compact!)
         sr_yaml = yaml.safe_load(compile_shadowrocket_yaml(store, pers, relay_mode="group")[0])
         sr_fr = next(p for p in sr_yaml["proxies"] if "SelfHosted-FR-Reality" in p["name"])
         assert sr_fr.get("dialer-proxy") == "🔗 ANYTLS 链式前置"
         sr_conf = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr")
-        assert "🔗 ANYTLS 链式前置 = fallback," in sr_conf
+        sr_anytls_line = next(ln for ln in sr_conf.splitlines() if ln.startswith("🔗 ANYTLS 链式前置 = fallback,"))
+        assert "policy-regex-filter" not in sr_anytls_line
+        assert "SelfHosted-FR-Reality" not in sr_anytls_line and "UR-" not in sr_anytls_line
         assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sr_conf
         assert "cn-site-0.example.cn" not in sr_conf
+
+        # SR-PR3-01: Shadowrocket compact mode must NEVER self-loop or produce 0-node SR_US_INFI / SR_REG!
+        pers_compact = {**pers, "node_name_style": "compact"}
+        sr_conf_comp = compile_shadowrocket_conf(store, pers_compact, base_url="https://hub.example.internal/sr")
+        sr_anytls_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("🔗 ANYTLS 链式前置 = fallback,"))
+        assert "policy-regex-filter" not in sr_anytls_comp
+        assert "UR-" not in sr_anytls_comp and "Gravelines" not in sr_anytls_comp
+        assert "HongKong" in sr_anytls_comp
+        sr_us_infi_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("🇺🇸 美国-INFI = url-test,"))
+        sr_reg_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("⚡ 日常高速 · 自动 = url-test,"))
+        assert "policy-regex-filter" not in sr_us_infi_comp and "SanJose" in sr_us_infi_comp
+        assert "policy-regex-filter" not in sr_reg_comp and "HongKong" in sr_reg_comp
+
+        # SR-PR3-02: Shadowrocket remote rulesets mode orders ai-google -> direct-bypass -> proxy -> direct (no duplicate personal-direct)
+        sr_conf_remote = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr", use_remote_rulesets=True)
+        sr_rem_lines = sr_conf_remote.splitlines()
+        idx_ai_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/ai-google.list," in l)
+        idx_db_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/direct-bypass.list,DIRECT" in l)
+        idx_px_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/proxy.list," in l)
+        idx_dr_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/direct.list,DIRECT" in l)
+        assert idx_ai_rs < idx_db_rs < idx_px_rs < idx_dr_rs
+
+        # SR-PR3-04: Surfboard exposes self_hosted (Trojan/SS) & dynamic country groups in main/AI selectors
+        cfg_sf = store.get_config()
+        cfg_sf["custom_proxies"].append({
+            "id": "sh-fr-trojan",
+            "name": "🇫🇷 SelfHosted-FR-Trojan",
+            "enabled": True,
+            "group": "self_hosted",
+            "use_relay": False,
+            "proxy": {"name": "🇫🇷 SelfHosted-FR-Trojan", "type": "trojan", "server": "198.51.100.78", "port": 443, "password": "pw", "sni": "fr.example"},
+        })
+        store.save_config(cfg_sf)
+        sf_txt2, _ = compile_surfboard_conf(store, pers, base_url="https://hub.example.internal/sr")
+        sf_main_ln = next(l for l in sf_txt2.splitlines() if l.startswith(f"{G_MAIN} = select,"))
+        sf_ai_ln = next(l for l in sf_txt2.splitlines() if l.startswith(f"{G_AI} = select,"))
+        assert "🇫🇷 SelfHosted-FR-Trojan" in sf_main_ln and "🇫🇷 法国节点" in sf_main_ln
+        assert "🇫🇷 SelfHosted-FR-Trojan" in sf_ai_ln and "🇫🇷 法国节点" in sf_ai_ln
+        # Restore config without extra trojan node
+        store.save_config(cfg)
 
         # Sing-box JSON: concrete AnyTLS HK leaf detour + dns_direct bypass + zero OOM bloat + no Mihomo-only key
         sb_doc = json.loads(compile_singbox_json(store, pers, base_url="https://hub.example.internal/sr", sb_v14=True)[0])
@@ -1693,8 +1736,12 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
             assert r_cni.status_code == 200 and "IP-CIDR,203.0.0.0/32,no-resolve" in r_cni.text
             assert len([ln for ln in r_cni.text.splitlines() if ln.startswith("IP-CIDR,")]) == 600
 
+            r_db = requests.get(f"{base}/sub/tok-pr3-personal/rules/direct-bypass.list", timeout=5)
+            assert r_db.status_code == 200 and "DOMAIN-SUFFIX,dmit.io" in r_db.text and "DOMAIN-SUFFIX,my-vps-billing.example" in r_db.text
+
             r_dir = requests.get(f"{base}/sub/tok-pr3-personal/rules/direct.list", timeout=5)
-            assert r_dir.status_code == 200 and "DOMAIN-SUFFIX,dmit.io" in r_dir.text and "cn-site-0.example.cn" not in r_dir.text
+            assert r_dir.status_code == 200 and "DOMAIN-SUFFIX,baidu.com" in r_dir.text and "cn-site-0.example.cn" not in r_dir.text
+            assert "DOMAIN-SUFFIX,aliyun.com" not in r_dir.text  # personal-direct is not duplicated in direct.list
 
             r_set = requests.post(
                 f"{base}/api/audit/settings",

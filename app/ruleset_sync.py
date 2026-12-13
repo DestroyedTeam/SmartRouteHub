@@ -248,18 +248,47 @@ def get_merged_cn_rules(
 
     with _MERGED_CN_CACHE_LOCK:
         cached = _MERGED_CN_CACHE.get(cache_key)
-    if cached is None:
-        combined: list[tuple[str, str]] = []
-        for src in cn_sources:
-            cache = store.read_ruleset_cache(src["id"])
-            for entry in cache.get("rules", []):
-                if isinstance(entry, (list, tuple)) and len(entry) == 2:
-                    combined.append((str(entry[0]), str(entry[1])))
-        cached = prune_and_merge_rules(combined)
-        with _MERGED_CN_CACHE_LOCK:
-            if len(_MERGED_CN_CACHE) > 32:
-                _MERGED_CN_CACHE.clear()
-            _MERGED_CN_CACHE[cache_key] = cached
+    if cached is not None:
+        if max_inline is not None and len(cached) > max_inline:
+            return []
+        return list(cached)
+
+    # SR-PR3-03: Fast short-circuit on cold cache when caller only wants inline-sized CN rules.
+    # Avoids reading/pruning 110k+ MetaCubeX entries (~500ms) only to discard them.
+    if max_inline is not None:
+        total_bytes = sum(sz for _p, _mt, sz in sig_parts)
+        if total_bytes > max_inline * 256:
+            # Verify lower bound on distinct irreducible buckets in O(N) without regex/CIDR parsing
+            seen_buckets: set[str] = set()
+            for src in cn_sources:
+                cache = store.read_ruleset_cache(src["id"])
+                for entry in cache.get("rules", []):
+                    if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                        continue
+                    rt = str(entry[0]).strip().upper()
+                    val = str(entry[1]).strip().lower()
+                    if rt in ("DOMAIN", "DOMAIN-SUFFIX"):
+                        parts = val.lstrip("+.").split(".")
+                        if len(parts) >= 2:
+                            seen_buckets.add("d:" + ".".join(parts[-2:]))
+                    elif rt == "IP-CIDR":
+                        seen_buckets.add("4:" + val.split(".", 1)[0] + ":" + val)
+                    elif rt == "IP-CIDR6":
+                        seen_buckets.add("6:" + val)
+                    if len(seen_buckets) > max_inline:
+                        return []
+
+    combined: list[tuple[str, str]] = []
+    for src in cn_sources:
+        cache = store.read_ruleset_cache(src["id"])
+        for entry in cache.get("rules", []):
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                combined.append((str(entry[0]), str(entry[1])))
+    cached = prune_and_merge_rules(combined)
+    with _MERGED_CN_CACHE_LOCK:
+        if len(_MERGED_CN_CACHE) > 32:
+            _MERGED_CN_CACHE.clear()
+        _MERGED_CN_CACHE[cache_key] = cached
 
     if max_inline is not None and len(cached) > max_inline:
         return []

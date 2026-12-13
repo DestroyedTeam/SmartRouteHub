@@ -166,8 +166,9 @@ def _measure_cf_download(
 ) -> float:
     """Measure Cloudflare download throughput (Mbps) for a given payload size with retries.
 
-    When steady_state=True (large tier), excludes the initial 0.6s TCP slow-start/TLS ramp
-    if sufficient post-ramp bytes arrive so sustained throughput reflects real pipe speed.
+    When steady_state=True (large tier), excludes the initial 0.45s TCP slow-start/TLS ramp
+    if sufficient post-ramp bytes arrive so sustained throughput reflects real pipe speed
+    (including fast 80-100Mbps nodes completing 10MB in ~0.9-1.1s).
     """
     url = f"https://speed.cloudflare.com/__down?bytes={size_bytes}"
     for attempt in range(retries):
@@ -182,7 +183,7 @@ def _measure_cf_download(
                         if chunk:
                             total += len(chunk)
                         now = time.monotonic()
-                        if steady_state and ramp_t is None and (now - t0) >= 0.6:
+                        if steady_state and ramp_t is None and (now - t0) >= 0.45:
                             ramp_t = now
                             ramp_bytes = total
                         if now - t0 >= max_secs:
@@ -193,8 +194,8 @@ def _measure_cf_download(
                 if (
                     steady_state
                     and ramp_t is not None
-                    and elapsed >= 1.2
-                    and (t_end - ramp_t) >= 0.4
+                    and elapsed >= 0.9
+                    and (t_end - ramp_t) >= 0.3
                     and (total - ramp_bytes) >= 262_144
                 ):
                     return round(((total - ramp_bytes) * 8.0) / ((t_end - ramp_t) * 1_000_000.0), 2)

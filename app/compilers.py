@@ -1037,12 +1037,10 @@ def compile_shadowrocket_ruleset(profile: dict, category: str, store: ConfigStor
         if pr:
             for rtype, val in pr["direct"]:
                 lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
-    elif category == "direct":
-        if pr:
-            for rtype, val in pr["direct"]:
-                lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
+    elif category == "direct-bypass":
         for rtype, val in _get_direct_bypass_rules(store, profile):
             lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
+    elif category == "direct":
         for rtype, val in get_merged_cn_rules(store, max_inline=MAX_INLINE_CN_RULES):
             lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
         for rtype, val in LAN_AND_CN_DIRECT_RULES:
@@ -1217,11 +1215,21 @@ def compile_shadowrocket_conf(
         re_alive_guard = r"^(?!.*(剩余|到期|INFI|無法|官網))"
 
     sr_is_compact = str(profile.get("node_name_style", "raw") or "raw").strip().lower() == "compact"
-    sr_anytls_relay_rx = (
-        f"{re_alive_guard}.*(HK|香港|SG|新加坡|JP|日本|US|美国)"
-        if sr_is_compact
-        else f"{re_alive_guard}.*\\[AnyTLS\\].*(HK|香港|SG|新加坡|JP|日本|US|美国)"
-    )
+    # SR-PR3-01: Always bind SR_RELAY_ANYTLS to explicit upstream AnyTLS members (sr_cls["anytls_relay"])
+    # so it can NEVER include non-AnyTLS, UR-, or self_hosted nodes (zero self-loop in both raw and compact modes!).
+    sr_anytls_explicit = [m for m in sr_cls.get("anytls_relay", []) if "," not in m and "=" not in m]
+    sr_us_infi_explicit = [m for m in sr_cls.get("us_infi", []) if "," not in m and "=" not in m]
+    sr_reg_explicit = [m for m in sr_cls.get("reg_auto", []) if "," not in m and "=" not in m]
+
+    if sr_is_compact and sr_us_infi_explicit:
+        sr_us_infi_line = f"{SR_US_INFI} = url-test, {', '.join(sr_us_infi_explicit)}, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80"
+    else:
+        sr_us_infi_line = f"{SR_US_INFI} = url-test, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_us_infi}"
+
+    if sr_is_compact and sr_reg_explicit:
+        sr_reg_line = f"{SR_REG} = url-test, {', '.join(sr_reg_explicit)}, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80"
+    else:
+        sr_reg_line = f"{SR_REG} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*((香港|日本|新加坡)高速|\\[AnyTLS\\].*(HK|JP|SG))"
 
     lines = [
         f"# SmartRoute Hub · Shadowrocket 智能分流配置 ({profile.get('name', profile.get('id'))})",
@@ -1250,8 +1258,8 @@ def compile_shadowrocket_conf(
         f"{SR_UR} = select, policy-regex-filter=(UR-|家宽|家寬|住宅|Residential)",
         f"{SR_RELAY} = select, {', '.join(sr_relay_members)}",
         *(
-            [f"{SR_RELAY_ANYTLS} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={sr_anytls_relay_rx}"]
-            if sr_needs_anytls_relay
+            [f"{SR_RELAY_ANYTLS} = fallback, {', '.join(sr_anytls_explicit)}, url=https://www.gstatic.com/generate_204, interval=600, timeout=8"]
+            if (sr_needs_anytls_relay and sr_anytls_explicit)
             else []
         ),
         f"{SR_US_STICKY} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={re_us_clean}",
@@ -1259,8 +1267,8 @@ def compile_shadowrocket_conf(
         f"{SR_SG_STICKY} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={re_sg_clean}",
         f"{SR_SG_DED} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_sg_clean}",
         f"{SR_JP_DED} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_jp_clean}",
-        f"{SR_US_INFI} = url-test, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_us_infi}",
-        f"{SR_REG} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*((香港|日本|新加坡)高速|\\[AnyTLS\\].*(HK|JP|SG))",
+        sr_us_infi_line,
+        sr_reg_line,
         f"{SR_HK} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*(香港|HK)",
         f"{SR_JP} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*(日本|JP)",
         f"{SR_SG} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*(新加坡|SG)",
@@ -1287,6 +1295,7 @@ def compile_shadowrocket_conf(
             lines.append(f"RULE-SET,{b}/sub/{tok}/rules/reject.list,REJECT")
         lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/ai-google.list,{SR_AI}")
+        lines.append(f"RULE-SET,{b}/sub/{tok}/rules/direct-bypass.list,DIRECT")
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/proxy.list,{SR_MAIN}")
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/direct.list,DIRECT")
     else:
@@ -1902,6 +1911,7 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
         return _uniq([x.replace("=", "-").replace(",", " ") for x in lst if x.replace("=", "-").replace(",", " ") in valid_names])
 
     ur_list = flt(cls["ur"])
+    self_hosted_list = flt(cls["self_hosted"])
     # Surfboard skips AnyTLS, so if US airport clean pool is empty, fall back to clean UR US residential node!
     us_sticky = flt(cls["us_sticky"]) or flt([n for n in cls["ur"] if REGION_RES["US"].search(n)]) or flt(cls["us"])
     jp_sticky = flt(cls["jp_sticky"]) or flt(cls["jp"])
@@ -1953,10 +1963,10 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
     add_sub(G_ALL, f"{G_ALL} = select, {', '.join(all_list)}")
 
     pick = lambda names: [x for x in names if x in sub_names]
-    main_choices = _uniq(pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_REG_AUTO, G_UR]) + ur_list + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR] + sf_dyn_names + [G_ALL]) + ["DIRECT"])
-    valid_ai = sub_names | set(ur_list) | {G_MAIN}
+    main_choices = _uniq(pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_REG_AUTO, G_UR]) + ur_list + self_hosted_list + pick([G_HK, G_JP, G_SG, G_US, G_TW, G_UK, G_KR] + sf_dyn_names + [G_ALL]) + ["DIRECT"])
+    valid_ai = sub_names | set(ur_list) | set(self_hosted_list) | {G_MAIN}
     ai_first = _resolve_ai_first_choice(profile, cls, valid_ai, G_MAIN)
-    ai_choices = _uniq(ai_first + pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_UR]) + ur_list + [G_MAIN] + pick([G_US, G_JP, G_SG, G_UK, G_KR, G_ALL]))
+    ai_choices = _uniq(ai_first + pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_UR]) + ur_list + self_hosted_list + [G_MAIN] + pick([G_US, G_JP, G_SG, G_UK, G_KR] + sf_dyn_names + [G_ALL]))
     relay_choices = _uniq(pick([G_JP_STICKY, G_SG_STICKY, G_JP, G_SG, G_HK, G_REG_AUTO]) + ["DIRECT"])
 
     top_groups = [
