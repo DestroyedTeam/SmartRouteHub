@@ -1516,7 +1516,7 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         cfg = store.get_config()
         cfg["site"]["admin_token"] = "adm-pr3-test"
         cfg["site"]["public_base_url"] = "https://hub.example.internal/sr"
-        assert cfg["site"]["speed_test_concurrency"] == 1
+        assert cfg["site"]["speed_test_concurrency"] == 4
         cfg["upstreams"] = [
             {"id": "up_a", "name": "UpA", "url": "https://example.invalid/a", "enabled": True},
             {"id": "up_b", "name": "UpB", "url": "https://example.invalid/b", "enabled": True},
@@ -1758,10 +1758,25 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
             r_set = requests.post(
                 f"{base}/api/audit/settings",
                 headers={"X-Admin-Token": "adm-pr3-test"},
+                json={"audit_interval_hours": 8, "speed_test_concurrency": 5},
+                timeout=5,
+            )
+            assert r_set.status_code == 200 and r_set.json()["speed_test_concurrency"] == 5
+            r_clamp = requests.post(
+                f"{base}/api/audit/settings",
+                headers={"X-Admin-Token": "adm-pr3-test"},
+                json={"audit_interval_hours": 8, "speed_test_concurrency": 99},
+                timeout=5,
+            )
+            assert r_clamp.status_code == 200 and r_clamp.json()["speed_test_concurrency"] == 8
+            # Explicitly set concurrency=1 to verify serial override still works
+            r_ser = requests.post(
+                f"{base}/api/audit/settings",
+                headers={"X-Admin-Token": "adm-pr3-test"},
                 json={"audit_interval_hours": 8, "speed_test_concurrency": 1},
                 timeout=5,
             )
-            assert r_set.status_code == 200 and r_set.json()["speed_test_concurrency"] == 1
+            assert r_ser.status_code == 200 and r_ser.json()["speed_test_concurrency"] == 1
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -1806,9 +1821,40 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         ar_proxies = aud_groups["AUDIT-RELAY"]["proxies"]
         assert ar_proxies[0].startswith("[AnyTLS]🇭🇰 HK") and ar_proxies[-1] == "DIRECT"
         assert not any("BGP|CUCM" in m for m in ar_proxies)
+        assert aud_doc["dns"]["proxy-server-nameserver"] == ["https://120.53.53.53/dns-query"]
         aud_fr = next(p for p in aud_doc["proxies"] if p["name"] == "🇫🇷 SelfHosted-FR-Reality")
         aud_ur = next(p for p in aud_doc["proxies"] if p["name"] == "🇺🇸 UR-US-ATT-Austin")
         assert aud_fr.get("dialer-proxy") == "AUDIT-RELAY" and aud_ur.get("dialer-proxy") == "AUDIT-RELAY"
+
+        # 7. v2.3.1: Stage 1.5 exponential backoff recovery (total 3 full attempts recovers flaky node!)
+        flaky_attempts = {"n": 0}
+
+        def _flaky_google(px, retries=3):
+            # Port 38100 is first proxy (🇫🇷 SelfHosted-FR-Reality); fail attempts 1 & 2, succeed on attempt 3!
+            if ":38100" in px["http"]:
+                flaky_attempts["n"] += 1
+                if flaky_attempts["n"] < 3:
+                    return ("abnormal", False, "")
+                return ("clean", False, "France")
+            return ("clean", False, "United States")
+
+        auditor_rec = NodeAuditor(store)
+        with patch("app.node_auditor.find_mihomo_binary", return_value="/usr/bin/true"), \
+             patch("app.node_auditor.subprocess.Popen", side_effect=_fake_popen), \
+             patch("app.node_auditor.time.sleep", return_value=None), \
+             patch("app.node_auditor._probe_google_terms", side_effect=_flaky_google), \
+             patch("app.node_auditor._probe_top12_services", return_value={"google": {"ok": True, "detail": "France"}}), \
+             patch("app.node_auditor._query_ip_purity_batch", return_value={}), \
+             patch("app.node_auditor._measure_cf_download", return_value=45.0), \
+             patch("app.node_auditor._measure_cf_upload", return_value=12.0), \
+             patch("app.node_auditor.requests.get", side_effect=requests.ConnectionError("skip rtt")):
+            res_rec = auditor_rec.run_audit(trigger_reason="test-backoff-recovery")
+        assert res_rec["ok"] is True
+        rec_nodes = store.read_node_audit()["nodes"]
+        assert flaky_attempts["n"] == 3, f"Expected 3 total attempts, got {flaky_attempts['n']}"
+        assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["status"] == "clean"
+        assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["retry_count"] == 2
+        assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["download_mbps"] > 0
 
 
 if __name__ == "__main__":
