@@ -2393,11 +2393,25 @@ def test_v234_high_speed_download_cdn_isolation_and_5client_parity():
         assert not any("(NETWORK,UDP),(DST-PORT,443)" in r for r in c_allow_rules)
         assert c_allow_rules.index(f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}") < c_allow_rules.index(f"DOMAIN-SUFFIX,claude.ai,{G_AI}")
 
-        # 3. Shadowrocket inline & remote rulesets + Surfboard + Sing-box parity
+        # 3. Shadowrocket inline & remote rulesets (SR-PR8-01 / ER-009 regex-decoupled!) + Surfboard + Sing-box parity
         sr_inline = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr", use_remote_rulesets=False)
         assert f"{G_DOWNLOAD} = select, {G_DOWNLOAD_AUTO}," in sr_inline
         sr_dl_auto = next(l for l in sr_inline.splitlines() if l.startswith(f"{G_DOWNLOAD_AUTO} = url-test,"))
-        assert "TW 01" in sr_dl_auto and "SG 01" in sr_dl_auto and "HK 01" not in sr_dl_auto and "UR-" not in sr_dl_auto and "FR · Self" not in sr_dl_auto
+        assert "policy-regex-filter=" in sr_dl_auto and "Mbps" not in sr_dl_auto and "ms" not in sr_dl_auto
+        sr_dl_rx = sr_dl_auto.split("policy-regex-filter=", 1)[1].strip()
+        sr_yaml_names = [p["name"] for p in yaml.safe_load(compile_shadowrocket_yaml(store, pers, relay_mode="group")[0])["proxies"]]
+        sr_dl_hits = [n for n in sr_yaml_names if re.search(sr_dl_rx, n)]
+        assert any("TW 01" in n for n in sr_dl_hits) and any("SG 01" in n for n in sr_dl_hits) and any("JP 01" in n for n in sr_dl_hits)
+        assert not any(tok in n for n in sr_dl_hits for tok in ("HK", "UR-", "· Self", "· Res", "🔴送中", "⚠️"))
+        # ASCII & no-badge modes also obey ER-009 (policy-regex-filter, zero Mbps/ms literals, excludes HK/UR/Self/⚠️)
+        for extra_prof in ({**pers, "badge_style": "ascii"}, {**pers, "show_status_badge": False}):
+            sr_alt = compile_shadowrocket_conf(store, extra_prof, base_url="https://hub.example.internal/sr")
+            sr_alt_ln = next(l for l in sr_alt.splitlines() if l.startswith(f"{G_DOWNLOAD_AUTO} = url-test,"))
+            assert "policy-regex-filter=" in sr_alt_ln and "Mbps" not in sr_alt_ln and "ms" not in sr_alt_ln
+            alt_rx = sr_alt_ln.split("policy-regex-filter=", 1)[1].strip()
+            alt_names = [p["name"] for p in yaml.safe_load(compile_shadowrocket_yaml(store, extra_prof, relay_mode="group")[0])["proxies"]]
+            alt_hits = [n for n in alt_names if re.search(alt_rx, n)]
+            assert alt_hits and not any(tok in n for n in alt_hits for tok in ("HK", "UR-", "· Self", "· Res", "⚠️"))
         assert sr_inline.index(f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}") < sr_inline.index("DOMAIN-SUFFIX,claude.ai,🤖 AI-GOOGLE")
 
         sr_remote = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr", use_remote_rulesets=True)

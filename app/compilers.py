@@ -1405,6 +1405,7 @@ def compile_shadowrocket_conf(
         re_jp_clean = r"^\[OK\](?!.*UR-).*(JP|日本)"
         re_sg_clean = r"^\[OK\](?!.*UR-).*(SG|新加坡)"
         re_us_infi = r"^\[OK\].*\[AnyTLS\].*US"
+        re_download_fast = r"^\[OK\](?!.*(HK|香港|UR-|· Self|· Res)).*"
         re_alive_guard = r"^(?!\[WARN\])(?!.*(剩余|到期|INFI|無法|官網))"
     elif use_dynamic_tags:
         # Zero-maintenance dynamic regex: matches ECS 8h-verified clean nodes tagged with leading ✅ automatically!
@@ -1412,12 +1413,14 @@ def compile_shadowrocket_conf(
         re_jp_clean = r"^✅(?!.*UR-).*(JP|日本)"
         re_sg_clean = r"^✅(?!.*UR-).*(SG|新加坡)"
         re_us_infi = r"^✅.*\[AnyTLS\].*US"
+        re_download_fast = r"^✅(?!.*(HK|香港|UR-|· Self|· Res)).*"
         re_alive_guard = r"^(?!⚠️)(?!.*(剩余|到期|INFI|無法|官網))"
     else:
         re_us_clean = r"\[AnyTLS\].*US"
         re_jp_clean = r"日本高速0[1245]\|BGP\|CUCM"
         re_sg_clean = r"\[AnyTLS\].*SG 01"
         re_us_infi = r"\[AnyTLS\].*US"
+        re_download_fast = r"^(?!⚠️)(?!.*(HK|香港|UR-|· Self|· Res|剩余|到期|INFI|無法|官網)).*(TW|SG|JP|US|台湾|新加坡|日本|美国)"
         re_alive_guard = r"^(?!.*(剩余|到期|INFI|無法|官網))"
 
     sr_is_compact = str(profile.get("node_name_style") or "compact").strip().lower() != "raw"
@@ -1426,9 +1429,10 @@ def compile_shadowrocket_conf(
     sr_clean_list = lambda key: [m for m in sr_cls.get(key, []) if "," not in m and "=" not in m]
     sr_us_infi_explicit = sr_clean_list("us_infi")
     sr_reg_explicit = sr_clean_list("reg_auto")
-    sr_download_explicit = sr_clean_list("download_fast")
+    # SR-PR8-01 / ER-009: Shadowrocket uppercases explicit [Proxy Group] member names on parse/edit and refreshes
+    # .conf independently of .yaml (8h Mbps/ms churn), so SR_DOWNLOAD_AUTO MUST use policy-regex-filter (never literal names!).
     sr_download_members = _uniq([
-        *([SR_DOWNLOAD_AUTO] if sr_download_explicit else []),
+        SR_DOWNLOAD_AUTO,
         SR_TW,
         SR_SG,
         SR_JP,
@@ -1491,11 +1495,7 @@ def compile_shadowrocket_conf(
         f"{SR_MAIN} = select, {', '.join(sr_main_members)}",
         f"{SR_AI} = select, {', '.join(sr_ai_members)}",
         f"{SR_DOWNLOAD} = select, {', '.join(sr_download_members)}",
-        *(
-            [f"{SR_DOWNLOAD_AUTO} = url-test, {', '.join(sr_download_explicit)}, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=50"]
-            if sr_download_explicit
-            else []
-        ),
+        f"{SR_DOWNLOAD_AUTO} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=50, policy-regex-filter={re_download_fast}",
         f"{SR_UR} = select, policy-regex-filter=(UR-|家宽|家寬|住宅|Residential)",
         f"{SR_RELAY} = select, {', '.join(sr_relay_members)}",
         *(
