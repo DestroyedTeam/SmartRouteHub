@@ -7,6 +7,7 @@
 """
 
 import copy
+import ipaddress
 import os
 import re
 import shutil
@@ -123,7 +124,35 @@ def _compute_scores(entry: dict) -> dict:
     return entry
 
 
-_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(str(value or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _extract_valid_dns_ipv4(payload: object) -> str:
+    """Extract first valid routable IPv4 A record from a DoH JSON response with Status==0 (SR-PR6-02)."""
+    if not isinstance(payload, dict):
+        return ""
+    if payload.get("Status") != 0:
+        return ""
+    ans = payload.get("Answer")
+    if not isinstance(ans, list):
+        return ""
+    for rec in ans:
+        if not isinstance(rec, dict) or rec.get("type") != 1:
+            continue
+        raw_ip = str(rec.get("data") or "").strip()
+        try:
+            addr = ipaddress.IPv4Address(raw_ip)
+        except ValueError:
+            continue
+        if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_reserved:
+            continue
+        return str(addr)
+    return ""
 
 
 def _pre_resolve_proxy_hosts(nodes: list[dict], relay_proxy: str = "") -> dict[str, str]:
@@ -137,7 +166,7 @@ def _pre_resolve_proxy_hosts(nodes: list[dict], relay_proxy: str = "") -> dict[s
         str(n.get("server") or "").strip().lower()
         for n in nodes
         if str(n.get("server") or "").strip()
-        and not _IPV4_RE.match(str(n.get("server") or "").strip())
+        and not _is_ip_literal(str(n.get("server") or "").strip())
         and ":" not in str(n.get("server") or "")
     })
     if not hosts:
@@ -150,10 +179,9 @@ def _pre_resolve_proxy_hosts(nodes: list[dict], relay_proxy: str = "") -> dict[s
         try:
             r = requests.get(f"https://120.53.53.53/resolve?name={host}&type=A", timeout=4)
             if r.status_code == 200:
-                ans = r.json().get("Answer") or []
-                for rec in ans:
-                    if rec.get("type") == 1 and _IPV4_RE.match(str(rec.get("data") or "")):
-                        return host, str(rec["data"])
+                ip = _extract_valid_dns_ipv4(r.json())
+                if ip:
+                    return host, ip
         except Exception:
             pass
         # 2. Cloudflare JSON DoH via relay fallback
@@ -166,10 +194,9 @@ def _pre_resolve_proxy_hosts(nodes: list[dict], relay_proxy: str = "") -> dict[s
                     timeout=5,
                 )
                 if r.status_code == 200:
-                    ans = r.json().get("Answer") or []
-                    for rec in ans:
-                        if rec.get("type") == 1 and _IPV4_RE.match(str(rec.get("data") or "")):
-                            return host, str(rec["data"])
+                    ip = _extract_valid_dns_ipv4(r.json())
+                    if ip:
+                        return host, ip
             except Exception:
                 pass
         return host, ""
@@ -353,8 +380,8 @@ def _probe_top12_services(px: dict, entry: dict) -> dict:
     except Exception:
         svcs["chatgpt"] = {"ok": False, "detail": "Timeout"}
 
-    # Fast-path completely dead node (no RTT, no Google Terms, no ChatGPT trace)
-    if entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry["exit_ip"]:
+    # Fast-path completely dead node (no RTT, no Google Terms/CAPTCHA, no ChatGPT trace)
+    if entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry.get("google_captcha") and not entry["exit_ip"]:
         for k, _ in TOP12_SERVICES:
             svcs.setdefault(k, {"ok": False, "detail": "Unreachable"})
         return svcs
@@ -854,7 +881,7 @@ class NodeAuditor:
                 target_entry["status"] = st
                 target_entry["google_captcha"] = cap
                 target_entry["google_country"] = gc
-                if st != "abnormal" or rtts:
+                if st != "abnormal" or cap or rtts:
                     target_entry["services"] = _probe_top12_services(px, target_entry)
                     if not target_entry["exit_ip"]:
                         try:
@@ -919,7 +946,7 @@ class NodeAuditor:
                 pt = port_map[entry["name"]]
                 px = {"http": f"http://127.0.0.1:{pt}", "https": f"http://127.0.0.1:{pt}"}
 
-                is_dead = entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry["exit_ip"]
+                is_dead = entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry.get("google_captcha") and not entry["exit_ip"]
                 if is_dead:
                     sp_small = _measure_cf_download(px, 100_000, max_secs=2.0, retries=1)
                     if sp_small <= 0:

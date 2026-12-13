@@ -1857,16 +1857,131 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["retry_count"] == 2
         assert rec_nodes["🇫🇷 SelfHosted-FR-Reality"]["download_mbps"] > 0
 
-        # 8. v2.3.2: _pre_resolve_proxy_hosts injects hosts map & Web UI maps retry_abnormal
+        # 8. SR-PR6-01: Stage 1 timeout + Stage 1.5 CAPTCHA (no RTT) MUST still run independent services & report CAPTCHA consistently!
+        cap_calls = {"google": 0}
+
+        def _captcha_on_retry(px, retries=3):
+            if ":38100" in px["http"]:
+                cap_calls["google"] += 1
+                if cap_calls["google"] == 1:
+                    return ("abnormal", False, "")
+                return ("abnormal", True, "")
+            return ("clean", False, "United States")
+
+        def _fake_get_captcha(url, **kwargs):
+            class _RespOk:
+                def __init__(self, code, text=""):
+                    self.status_code = code
+                    self.text = text
+                    self.headers = {}
+            if "api.github.com/zen" in url:
+                return _RespOk(200, "ok")
+            if "api.ipify.org" in url:
+                return _RespOk(200, "198.51.100.77")
+            raise requests.ConnectionError("timeout")
+
+        auditor_cap = NodeAuditor(store)
+        with patch("app.node_auditor.find_mihomo_binary", return_value="/usr/bin/true"), \
+             patch("app.node_auditor.subprocess.Popen", side_effect=_fake_popen), \
+             patch("app.node_auditor.time.sleep", return_value=None), \
+             patch("app.node_auditor._pre_resolve_proxy_hosts", return_value={}), \
+             patch("app.node_auditor._probe_google_terms", side_effect=_captcha_on_retry), \
+             patch("app.node_auditor._query_ip_purity_batch", return_value={}), \
+             patch("app.node_auditor._measure_cf_download", return_value=20.0), \
+             patch("app.node_auditor._measure_cf_upload", return_value=5.0), \
+             patch("app.node_auditor.requests.get", side_effect=_fake_get_captcha), \
+             patch("app.node_auditor.requests.head", side_effect=requests.ConnectionError("timeout")):
+            res_cap = auditor_cap.run_audit(trigger_reason="test-captcha-recovery")
+        assert res_cap["ok"] is True
+        cap_node = store.read_node_audit()["nodes"]["🇫🇷 SelfHosted-FR-Reality"]
+        assert cap_calls["google"] == 2, f"CAPTCHA node must stop after 1 recovery retry, got {cap_calls['google']}"
+        assert cap_node["google_captcha"] is True
+        assert cap_node["services"]["google"]["detail"] == "CAPTCHA"
+        assert cap_node["services"]["github"]["ok"] is True
+        assert cap_node["unlock_count"] >= 1 and cap_node["exit_ip"] == "198.51.100.77"
+
+        # 9. SR-PR6-02 / SR-PR6-03: Capture actual audit-mihomo.yaml for primary, fallback (invalid/non-zero Status), dedup, and dual-empty!
         from app.node_auditor import _pre_resolve_proxy_hosts
-        class _FakeDnsResp:
-            status_code = 200
+
+        class _DnsMockResp:
+            def __init__(self, payload, status_code=200):
+                self._payload = payload
+                self.status_code = status_code
             def json(self):
-                return {"Status": 0, "Answer": [{"type": 1, "data": "198.51.100.88"}]}
-        with patch("app.node_auditor.requests.get", return_value=_FakeDnsResp()):
-            hmap = _pre_resolve_proxy_hosts([{"server": "cfyes.example.invalid"}, {"server": "198.51.100.1"}])
-        assert hmap == {"cfyes.example.invalid": "198.51.100.88"}
-        assert "retry_abnormal:" in render_web_ui("")
+                return self._payload
+
+        # 9a. Primary DNSPod + fallback on Status!=0 / invalid IP (999.1.1.1, 0.0.0.0, 127.0.0.1) + deduplication
+        def _dns_router(url, **kwargs):
+            if "120.53.53.53/resolve" in url:
+                if "us01a.upstream-a.example" in url:
+                    return _DnsMockResp({"Status": 0, "Answer": [{"type": 1, "data": "999.1.1.1"}, {"type": 1, "data": "0.0.0.0"}, {"type": 1, "data": "198.51.100.11"}]})
+                if "us02a.upstream-a.example" in url:
+                    return _DnsMockResp({"Status": 3, "Answer": [{"type": 1, "data": "198.51.100.99"}]})  # NXDOMAIN must NOT be trusted!
+                if "us01b.upstream-a.example" in url:
+                    return _DnsMockResp({"Status": 0, "Answer": [{"type": 1, "data": "127.0.0.1"}]})  # loopback must fall back!
+                return _DnsMockResp({"Status": 0, "Answer": []})
+            if "1.1.1.1/dns-query" in url:
+                if "us02a.upstream-a.example" in url:
+                    return _DnsMockResp({"Status": 0, "Answer": [{"type": 1, "data": "198.51.100.22"}]})
+                if "us01b.upstream-a.example" in url:
+                    return _DnsMockResp({"Status": 0, "Answer": [{"type": 1, "data": "198.51.100.33"}]})
+                return _DnsMockResp({"Status": 2, "Answer": []})
+            raise requests.ConnectionError("non-dns")
+
+        cfg_r = store.get_config()
+        cfg_r["site"]["relay_proxy"] = "http://127.0.0.1:17890"
+        store.save_config(cfg_r)
+        captured_hosts_cfg = {}
+
+        def _capture_popen(cmd, **kwargs):
+            captured_hosts_cfg["doc"] = yaml.safe_load(Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8"))
+            p = MagicMock()
+            p.poll.return_value = None
+            return p
+
+        auditor_dns = NodeAuditor(store)
+        with patch("app.node_auditor.find_mihomo_binary", return_value="/usr/bin/true"), \
+             patch("app.node_auditor.subprocess.Popen", side_effect=_capture_popen), \
+             patch("app.node_auditor.time.sleep", return_value=None), \
+             patch("app.node_auditor._probe_google_terms", return_value=("clean", False, "United States")), \
+             patch("app.node_auditor._probe_top12_services", return_value={"google": {"ok": True, "detail": "United States"}}), \
+             patch("app.node_auditor._query_ip_purity_batch", return_value={}), \
+             patch("app.node_auditor._measure_cf_download", return_value=30.0), \
+             patch("app.node_auditor._measure_cf_upload", return_value=10.0), \
+             patch("app.node_auditor.requests.get", side_effect=_dns_router):
+            auditor_dns.run_audit(trigger_reason="test-hosts-yaml")
+        h_injected = captured_hosts_cfg["doc"].get("hosts") or {}
+        assert h_injected.get("us01a.upstream-a.example") == "198.51.100.11"
+        assert h_injected.get("us02a.upstream-a.example") == "198.51.100.22"
+        assert h_injected.get("us01b.upstream-a.example") == "198.51.100.33"
+        assert "198.51.100.77" not in h_injected  # raw IPv4 literal never placed in hosts
+
+        # 9b. Dual-empty / all-invalid DNS -> `hosts` key MUST be omitted cleanly from audit-mihomo.yaml
+        captured_empty_cfg = {}
+
+        def _capture_empty_popen(cmd, **kwargs):
+            captured_empty_cfg["doc"] = yaml.safe_load(Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8"))
+            p = MagicMock()
+            p.poll.return_value = None
+            return p
+
+        with patch("app.node_auditor.find_mihomo_binary", return_value="/usr/bin/true"), \
+             patch("app.node_auditor.subprocess.Popen", side_effect=_capture_empty_popen), \
+             patch("app.node_auditor.time.sleep", return_value=None), \
+             patch("app.node_auditor._probe_google_terms", return_value=("clean", False, "United States")), \
+             patch("app.node_auditor._probe_top12_services", return_value={"google": {"ok": True, "detail": "United States"}}), \
+             patch("app.node_auditor._query_ip_purity_batch", return_value={}), \
+             patch("app.node_auditor._measure_cf_download", return_value=30.0), \
+             patch("app.node_auditor._measure_cf_upload", return_value=10.0), \
+             patch("app.node_auditor.requests.get", return_value=_DnsMockResp({"Status": 0, "Answer": []})):
+            auditor_dns.run_audit(trigger_reason="test-hosts-empty")
+        assert "hosts" not in captured_empty_cfg["doc"]
+
+        # 9c. Direct dedup check & SR-PR6-04 Web UI wording check
+        with patch("app.node_auditor.requests.get", return_value=_DnsMockResp({"Status": 0, "Answer": [{"type": 1, "data": "198.51.100.88"}]})) as m_get:
+            hmap = _pre_resolve_proxy_hosts([{"server": "cfyes.example.invalid"}, {"server": "CFYES.example.invalid"}, {"server": "198.51.100.1"}])
+        assert hmap == {"cfyes.example.invalid": "198.51.100.88"} and m_get.call_count == 1
+        assert "最多复测 2 次，含首轮共 3 轮" in render_web_ui("")
 
 
 if __name__ == "__main__":
