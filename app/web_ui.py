@@ -331,7 +331,7 @@ def render_web_ui(base_path: str) -> str:
       <div class="brand">
         <div class="brand-mark">SR</div>
         <div>
-          <h1>SmartRoute Hub <span class="pill ok">v2.3.1 高可用链式与退避重试体检引擎</span></h1>
+          <h1>SmartRoute Hub <span class="pill ok">v2.3.2 全量预解析与退避体检引擎</span></h1>
           <div class="brand-sub" id="baseInfo">加载中...</div>
         </div>
       </div>
@@ -700,6 +700,7 @@ function handleAuditPolling() {{
       starting_mihomo: '正在启动隔离体检引擎...',
       geo_and_connectivity: '阶段 1/3 · 检测 Google 送中真值与连通延迟',
       geo_and_services: '阶段 1/3 · 检测 3x RTT/抖动 + Google 送中 + Top12 海外服务解锁',
+      retry_abnormal: '阶段 1.5/3 · 异常节点低并发指数退避复测（最多复测 2 次，含首轮共 3 轮）',
       ip_purity: '阶段 2/3 · 批量评估出口 IP 纯净度与住宅属性',
       speed_test: '阶段 3/3 · 全员 Cloudflare 小/中/大文件下行 + 上行带宽实测',
     }};

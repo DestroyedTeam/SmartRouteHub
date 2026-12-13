@@ -7,6 +7,7 @@
 """
 
 import copy
+import ipaddress
 import os
 import re
 import shutil
@@ -121,6 +122,91 @@ def _compute_scores(entry: dict) -> dict:
     entry["purity_score"] = int(purity)
     entry["composite_score"] = float(composite)
     return entry
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(str(value or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _extract_valid_dns_ipv4(payload: object) -> str:
+    """Extract first valid routable IPv4 A record from a DoH JSON response with Status==0 (SR-PR6-02)."""
+    if not isinstance(payload, dict):
+        return ""
+    if payload.get("Status") != 0:
+        return ""
+    ans = payload.get("Answer")
+    if not isinstance(ans, list):
+        return ""
+    for rec in ans:
+        if not isinstance(rec, dict) or rec.get("type") != 1:
+            continue
+        raw_ip = str(rec.get("data") or "").strip()
+        try:
+            addr = ipaddress.IPv4Address(raw_ip)
+        except ValueError:
+            continue
+        if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_reserved:
+            continue
+        return str(addr)
+    return ""
+
+
+def _pre_resolve_proxy_hosts(nodes: list[dict], relay_proxy: str = "") -> dict[str, str]:
+    """Pre-resolve unique non-IP proxy server hostnames into Mihomo `hosts` (`use-hosts: true`).
+
+    Cloudflare/ISP split-horizon domains (e.g. `cfyes.*`) can return empty `NOERROR []` to
+    wire-format DoH queries originating from datacenter ECS IPs, while DNSPod JSON `/resolve`
+    (or Cloudflare DoH via relay) returns valid reachable IPv4 addresses.
+    """
+    hosts = sorted({
+        str(n.get("server") or "").strip().lower()
+        for n in nodes
+        if str(n.get("server") or "").strip()
+        and not _is_ip_literal(str(n.get("server") or "").strip())
+        and ":" not in str(n.get("server") or "")
+    })
+    if not hosts:
+        return {}
+
+    proxies_arg = {"http": relay_proxy, "https": relay_proxy} if relay_proxy else None
+
+    def _resolve_one(host: str) -> tuple[str, str]:
+        # 1. DNSPod JSON API (returns ISP-reachable A records even from datacenter ECS)
+        try:
+            r = requests.get(f"https://120.53.53.53/resolve?name={host}&type=A", timeout=4)
+            if r.status_code == 200:
+                ip = _extract_valid_dns_ipv4(r.json())
+                if ip:
+                    return host, ip
+        except Exception:
+            pass
+        # 2. Cloudflare JSON DoH via relay fallback
+        if proxies_arg:
+            try:
+                r = requests.get(
+                    f"https://1.1.1.1/dns-query?name={host}&type=A",
+                    headers={"Accept": "application/dns-json"},
+                    proxies=proxies_arg,
+                    timeout=5,
+                )
+                if r.status_code == 200:
+                    ip = _extract_valid_dns_ipv4(r.json())
+                    if ip:
+                        return host, ip
+            except Exception:
+                pass
+        return host, ""
+
+    out: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(hosts))) as ex:
+        for h, ip in ex.map(_resolve_one, hosts):
+            if ip:
+                out[h] = ip
+    return out
 
 
 def _query_ip_purity_batch(ips: list[str], relay_proxy: str = "") -> dict[str, dict]:
@@ -294,8 +380,8 @@ def _probe_top12_services(px: dict, entry: dict) -> dict:
     except Exception:
         svcs["chatgpt"] = {"ok": False, "detail": "Timeout"}
 
-    # Fast-path completely dead node (no RTT, no Google Terms, no ChatGPT trace)
-    if entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry["exit_ip"]:
+    # Fast-path completely dead node (no RTT, no Google Terms/CAPTCHA, no ChatGPT trace)
+    if entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry.get("google_captcha") and not entry["exit_ip"]:
         for k, _ in TOP12_SERVICES:
             svcs.setdefault(k, {"ok": False, "detail": "Unreachable"})
         return svcs
@@ -640,21 +726,27 @@ class NodeAuditor:
                 port_map[cp["name"]] = pt
                 meta_map[cp["name"]] = meta
 
+            cfg_boot = self.store.get_config()
+            relay_url_boot = cfg_boot.get("site", {}).get("relay_proxy", "").strip()
+            pre_hosts = _pre_resolve_proxy_hosts(proxies_clean, relay_proxy=relay_url_boot)
+
             mihomo_cfg = {
                 "mode": "rule",
                 "log-level": "silent",
                 "ipv6": False,
                 "unified-delay": True,
                 "tcp-concurrent": True,
+                **({"hosts": pre_hosts} if pre_hosts else {}),
                 "dns": {
                     "enable": True,
                     "ipv6": False,
+                    "use-hosts": True,
                     "enhanced-mode": "redir-host",
-                    # Use DNSPod DoH exclusively for proxy-server-nameserver so Alibaba Cloud ECS's 1ms 223.5.5.5
-                    # cannot win the DNS race with empty NOERROR on Cloudflare/CDN upstream hostnames (e.g. cfyes.*).
+                    # Use DNSPod primary + secondary DoH for proxy-server-nameserver (plus pre-resolved hosts)
+                    # so Alibaba Cloud ECS's 1ms 223.5.5.5 cannot win DNS races with empty NOERROR.
                     "default-nameserver": ["119.29.29.29", "223.5.5.5"],
-                    "proxy-server-nameserver": ["https://120.53.53.53/dns-query"],
-                    "nameserver": ["https://120.53.53.53/dns-query", "https://223.5.5.5/dns-query"],
+                    "proxy-server-nameserver": ["https://120.53.53.53/dns-query", "https://1.12.12.12/dns-query"],
+                    "nameserver": ["https://120.53.53.53/dns-query", "https://1.12.12.12/dns-query", "https://223.5.5.5/dns-query"],
                 },
                 "proxies": proxies_clean,
                 "proxy-groups": [
@@ -785,18 +877,19 @@ class NodeAuditor:
                 if rtts:
                     target_entry["latency_ms"] = int(round(sum(rtts) / len(rtts)))
                     target_entry["jitter_ms"] = int(round(statistics.pstdev(rtts))) if len(rtts) >= 2 else 0
-                st, cap, gc = _probe_google_terms(px, retries=2)
+                st, cap, gc = _probe_google_terms(px, retries=1)
                 target_entry["status"] = st
                 target_entry["google_captcha"] = cap
                 target_entry["google_country"] = gc
-                target_entry["services"] = _probe_top12_services(px, target_entry)
-                if not target_entry["exit_ip"]:
-                    try:
-                        rip = requests.get("https://api.ipify.org", proxies=px, timeout=5)
-                        if rip.status_code == 200 and rip.text.strip():
-                            target_entry["exit_ip"] = rip.text.strip()[:45]
-                    except Exception:
-                        pass
+                if st != "abnormal" or cap or rtts:
+                    target_entry["services"] = _probe_top12_services(px, target_entry)
+                    if not target_entry["exit_ip"]:
+                        try:
+                            rip = requests.get("https://api.ipify.org", proxies=px, timeout=5)
+                            if rip.status_code == 200 and rip.text.strip():
+                                target_entry["exit_ip"] = rip.text.strip()[:45]
+                        except Exception:
+                            pass
                 target_entry["region"] = _detect_region(target_entry["name"], target_entry["google_country"])
                 target_entry["checked_at"] = int(time.time())
 
@@ -853,7 +946,7 @@ class NodeAuditor:
                 pt = port_map[entry["name"]]
                 px = {"http": f"http://127.0.0.1:{pt}", "https": f"http://127.0.0.1:{pt}"}
 
-                is_dead = entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry["exit_ip"]
+                is_dead = entry["latency_ms"] == 0 and entry["status"] == "abnormal" and not entry.get("google_captcha") and not entry["exit_ip"]
                 if is_dead:
                     sp_small = _measure_cf_download(px, 100_000, max_secs=2.0, retries=1)
                     if sp_small <= 0:
