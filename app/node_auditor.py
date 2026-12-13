@@ -681,19 +681,19 @@ class NodeAuditor:
                 tier = 0 if is_anytls else (2 if is_vision else 1)
                 if "HK" in nm or "香港" in nm:
                     reg = 0
-                elif "TW" in nm or "台湾" in nm or "台灣" in nm:
-                    reg = 1
-                elif "SG" in nm or "新加坡" in nm:
-                    reg = 2
-                elif "JP" in nm or "日本" in nm:
-                    reg = 3
                 elif "US" in nm or "美国" in nm or "美國" in nm:
+                    reg = 1
+                elif "TW" in nm or "台湾" in nm or "台灣" in nm:
+                    reg = 2
+                elif "SG" in nm or "新加坡" in nm:
+                    reg = 3
+                elif "JP" in nm or "日本" in nm:
                     reg = 4
                 else:
                     reg = 5
                 return (tier, reg, nm)
 
-            # Unified high-availability AUDIT-RELAY: all AnyTLS (HK->TW->SG->JP->US->other) -> non-Vision backups -> DIRECT
+            # Unified high-availability AUDIT-RELAY: all AnyTLS (HK->US->TW->SG->JP->other) -> non-Vision backups -> DIRECT
             non_vision_relays = [
                 n["name"]
                 for n in sorted(

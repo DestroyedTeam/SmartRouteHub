@@ -2,6 +2,15 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.3.5] - 2026-12-13
+
+### Fixed
+- **Shadowrocket `ER-009` Complete Zero-Literal Group Regexification (`app/compilers.py`)**: Converted the remaining Shadowrocket `[Proxy Group]` definitions (`🔗 链式前置 · 自动`, `🇺🇸 美国-INFI`, `⚡ 日常高速 · 自动`, and `nobadge` sticky/dedicated fallbacks) from hardcoded literal node lists to pure `policy-regex-filter=` patterns across all badge modes (`emoji`, `ascii`, `nobadge`) and `rulesets=0/1`. Eliminates iOS Shadowrocket uppercase rewriting (`40MBPS · 277MS`) and 8-hour `Mbps`/`ms` churn causing 0-match `DIRECT` fallback and chained self-hosted node timeouts.
+
+### Changed
+- **Chained Front-Relay Region Priority (`app/compilers.py`, `app/node_auditor.py`)**: Updated unified `🔗 链式前置 · 自动` (Clash/Mihomo/FlClash/Surfboard/Sing-box) and `AUDIT-RELAY` region priority from `HK → TW → SG → JP → US` to **`HK → US → TW → SG → JP`** based on live peak-hour chained throughput measurements (`HK 8.73 > US 1.97 > TW 1.07 > SG 0.55 > JP 0.11 Mbps`) while preserving the unified high-availability pool.
+- **Android Client Guidance (`app/web_ui.py`, `README.md`)**: Highlighted **`FlClash`** and **`CMFA` (Clash Meta for Android)** as the recommended full-featured native Mihomo clients on Android, noting that Karing does not honor subscription-level `dialer-proxy` / `fallback` for chained nodes.
+
 ## [2.3.4] - 2026-12-13
 
 ### Added

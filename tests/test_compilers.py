@@ -1682,29 +1682,34 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sf_txt
         assert "cn-site-0.example.cn" not in sf_txt
 
-        # Shadowrocket YAML & Conf: unified G_RELAY -> explicit 🔗 链式前置 · 自动 (+ DIRECT, zero self-loop in compact & raw!)
+        # Shadowrocket YAML & Conf (ER-009): unified G_RELAY -> pure regex 🔗 链式前置 · 自动, zero literal Mbps/ms & zero self-loop!
         sr_yaml = yaml.safe_load(compile_shadowrocket_yaml(store, pers, relay_mode="group")[0])
         sr_fr = next(p for p in sr_yaml["proxies"] if "🇫🇷 FR · Self" in p["name"])
         sr_ur = next(p for p in sr_yaml["proxies"] if "🇺🇸 US · UR-01" in p["name"])
         assert sr_fr.get("dialer-proxy") == G_RELAY and sr_ur.get("dialer-proxy") == G_RELAY
         sr_conf = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr")
         sr_relay_sel = next(ln for ln in sr_conf.splitlines() if ln.startswith(f"{G_RELAY} = select,"))
-        assert f"{G_RELAY} = select, {G_RELAY_AUTO}," in sr_relay_sel
+        assert f"{G_RELAY} = select, {G_RELAY_AUTO}," in sr_relay_sel and ", DIRECT" in sr_relay_sel
         sr_relay_auto = next(ln for ln in sr_conf.splitlines() if ln.startswith(f"{G_RELAY_AUTO} = fallback,"))
-        assert "policy-regex-filter" not in sr_relay_auto and ", DIRECT," in sr_relay_auto
-        assert "FR · Self" not in sr_relay_auto and "UR-" not in sr_relay_auto and "🔴送中 🇭🇰 HK" in sr_relay_auto
+        assert "policy-regex-filter=" in sr_relay_auto and "Mbps" not in sr_relay_auto and "ms" not in sr_relay_auto
+        sr_yaml_names = [p["name"] for p in sr_yaml["proxies"]]
+        relay_rx = sr_relay_auto.split("policy-regex-filter=", 1)[1].strip()
+        relay_hits = [n for n in sr_yaml_names if re.search(relay_rx, n)]
+        assert relay_hits and not any(tok in n for n in relay_hits for tok in ("FR · Self", "UR-", "JP", "TR", "AR"))
         assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sr_conf
         assert "cn-site-0.example.cn" not in sr_conf
 
-        # SR-PR3-01: Shadowrocket compact mode must NEVER self-loop or produce 0-node SR_US_INFI / SR_REG!
+        # SR-PR3-01 + ER-009: SR_US_INFI & SR_REG use policy-regex-filter with zero self-loop and non-empty matches!
         sr_us_infi_comp = next(ln for ln in sr_conf.splitlines() if ln.startswith("🇺🇸 美国-INFI = url-test,"))
         sr_reg_comp = next(ln for ln in sr_conf.splitlines() if ln.startswith("⚡ 日常高速 · 自动 = url-test,"))
-        assert "policy-regex-filter" not in sr_us_infi_comp and "🇺🇸 US 01" in sr_us_infi_comp
-        assert "policy-regex-filter" not in sr_reg_comp and "🔴送中 🇭🇰 HK" in sr_reg_comp
-        # Raw mode opt-in also stays clean with zero self-loop
+        assert "policy-regex-filter=" in sr_us_infi_comp and "Mbps" not in sr_us_infi_comp
+        assert "policy-regex-filter=" in sr_reg_comp and "Mbps" not in sr_reg_comp
+        assert [n for n in sr_yaml_names if re.search(sr_us_infi_comp.split("policy-regex-filter=", 1)[1].strip(), n)]
+        assert [n for n in sr_yaml_names if re.search(sr_reg_comp.split("policy-regex-filter=", 1)[1].strip(), n)]
+        # Raw mode opt-in also uses ER-009 regex with zero literal node names
         sr_conf_raw = compile_shadowrocket_conf(store, {**pers, "node_name_style": "raw"}, base_url="https://hub.example.internal/sr")
         sr_relay_raw = next(ln for ln in sr_conf_raw.splitlines() if ln.startswith(f"{G_RELAY_AUTO} = fallback,"))
-        assert "SelfHosted-FR-Reality" not in sr_relay_raw and "UR-" not in sr_relay_raw and "BGP|CUCM" not in sr_relay_raw
+        assert "policy-regex-filter=" in sr_relay_raw and "SelfHosted-FR-Reality" not in sr_relay_raw and "Mbps" not in sr_relay_raw
 
         # SR-PR3-02: Shadowrocket remote rulesets mode orders ai-google -> direct-bypass -> proxy -> direct (no duplicate personal-direct)
         sr_conf_remote = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr", use_remote_rulesets=True)
@@ -2166,11 +2171,11 @@ def test_er008_node_naming_format_and_flag_hijack_guard():
                 assert matched, f"Shadowrocket regex matched 0 nodes: {ln}"
         assert "🇫🇷 法国节点" in next(l for l in sr_conf.splitlines() if l.startswith("🤖 AI-GOOGLE = select,"))
 
-        # 4. Compact mode with show_status_badge=False must still emit non-empty explicit sticky/ded groups (zero legacy [AnyTLS] regex!)
+        # 4. Compact mode with show_status_badge=False obeys ER-009 (pure policy-regex-filter, zero legacy [AnyTLS] and zero Mbps/ms literals!)
         sr_nb_conf = compile_shadowrocket_conf(store, {**prof, "show_status_badge": False}, base_url="https://hub.example.internal/sr")
         assert r"\[AnyTLS\]" not in sr_nb_conf and "BGP" not in sr_nb_conf
-        assert "🇺🇸 美国 · 粘性固定 = fallback, 🇺🇸 US 01" in sr_nb_conf
-        assert "🇯🇵 日本 · 粘性固定 = fallback, 🇯🇵 JP 01" in sr_nb_conf
+        assert "🇺🇸 美国 · 粘性固定 = fallback," in sr_nb_conf and "policy-regex-filter=" in next(l for l in sr_nb_conf.splitlines() if l.startswith("🇺🇸 美国 · 粘性固定 ="))
+        assert "🇯🇵 日本 · 粘性固定 = fallback," in sr_nb_conf and "policy-regex-filter=" in next(l for l in sr_nb_conf.splitlines() if l.startswith("🇯🇵 日本 · 粘性固定 ="))
 
         # 5. Surfboard, Sing-box, URI all compile cleanly with ER-008 names
         sf_txt, _ = compile_surfboard_conf(store, prof)
@@ -2460,6 +2465,130 @@ def test_v234_high_speed_download_cdn_isolation_and_5client_parity():
             httpd.server_close()
 
 
+
+
+def test_v235_er009_shadowrocket_zero_literals_and_relay_region_order():
+    """v2.3.5 (ER-009): Permanent gate ensuring Shadowrocket [Proxy Group] has ZERO literal Mbps/ms
+    across ALL badge/ruleset/naming combinations, all 4 dynamic auto groups match non-empty clean nodes,
+    and unified Clash/Sing-box/Auditor front-relay orders HK -> US -> TW -> SG -> JP."""
+    from app.compilers import G_DOWNLOAD_AUTO, G_RELAY_AUTO
+    from app.web_ui import render_web_ui
+
+    with tempfile.TemporaryDirectory() as td:
+        store = ConfigStore(td)
+        cfg = store.get_config()
+        cfg["site"]["public_base_url"] = "https://hub.example.internal/sr"
+        cfg["upstreams"] = [{"id": "u1", "name": "U1", "url": "https://example.invalid/u1", "enabled": True}]
+        cfg["custom_proxies"] = [
+            {
+                "id": "sh-fr",
+                "name": "🇫🇷 MyCloud-Emerald-FR",
+                "enabled": True,
+                "group": "self_hosted",
+                "use_relay": True,
+                "proxy": {"name": "🇫🇷 MyCloud-Emerald-FR", "type": "trojan", "server": "198.51.100.90", "port": 443, "password": "pw", "sni": "fr.example"},
+            },
+            {
+                "id": "ur-kr",
+                "name": "🇰🇷 UR-KR-SKB-Seoul",
+                "enabled": True,
+                "group": "ur_residential",
+                "use_relay": True,
+                "proxy": {"name": "🇰🇷 UR-KR-SKB-Seoul", "type": "http", "server": "kr.res.example", "port": 7161, "tls": True, "sni": "kr.res.example"},
+            },
+        ]
+        cfg["profiles"] = [
+            {
+                "id": "personal",
+                "name": "Personal",
+                "token": "tok-er009-p",
+                "include_upstreams": ["u1"],
+                "include_custom_groups": ["ur_residential", "self_hosted"],
+                "include_personal_rules": True,
+            }
+        ]
+        store.save_config(cfg)
+
+        fleet = [
+            {"name": "[AnyTLS]🇭🇰 HK 01ᴮ", "type": "anytls", "server": "hk1.example", "port": 443, "password": "p", "sni": "hk1.example"},
+            {"name": "[AnyTLS]🇺🇸 US 01ᴬ", "type": "anytls", "server": "us1.example", "port": 443, "password": "p", "sni": "us1.example"},
+            {"name": "[AnyTLS]🇨🇳 TW 01ᴬ", "type": "anytls", "server": "tw1.example", "port": 443, "password": "p", "sni": "tw1.example"},
+            {"name": "[AnyTLS]🇸🇬 SG 01ᴮ", "type": "anytls", "server": "sg1.example", "port": 443, "password": "p", "sni": "sg1.example"},
+            {"name": "[AnyTLS]🇯🇵 JP 01ᴬ", "type": "anytls", "server": "jp1.example", "port": 443, "password": "p", "sni": "jp1.example"},
+            {"name": "🇯🇵日本高速04|BGP|CUCM", "type": "trojan", "server": "jp2.example", "port": 443, "password": "p", "sni": "jp2.example"},
+            {"name": "[AnyTLS]🇹🇷 TR 01ᴮ", "type": "anytls", "server": "tr1.example", "port": 443, "password": "p", "sni": "tr1.example"},
+            {"name": "[AnyTLS]🇦🇷 AR 01ᴬ", "type": "anytls", "server": "ar1.example", "port": 443, "password": "p", "sni": "ar1.example"},
+            {"name": "🇨🇳台湾高速02|BGP|流媒体", "type": "trojan", "server": "tw2.example", "port": 443, "password": "p", "sni": "tw2.example"},
+        ]
+        store.write_upstream_cache("u1", {"proxies": fleet, "userinfo": {}, "updated_at": int(time.time())})
+        store.write_node_audit({
+            "version_id": "v-235-1",
+            "updated_at": int(time.time()),
+            "nodes": {
+                "🇫🇷 MyCloud-Emerald-FR": _compute_scores({"name": "🇫🇷 MyCloud-Emerald-FR", "status": "clean", "region": "FR", "is_custom": True, "custom_group": "self_hosted", "latency_ms": 1200, "speed_mbps": 14.0}),
+                "🇰🇷 UR-KR-SKB-Seoul": _compute_scores({"name": "🇰🇷 UR-KR-SKB-Seoul", "status": "clean", "region": "KR", "is_custom": True, "custom_group": "ur_residential", "latency_ms": 2500, "speed_mbps": 5.3}),
+                "[AnyTLS]🇭🇰 HK 01ᴮ": _compute_scores({"name": "[AnyTLS]🇭🇰 HK 01ᴮ", "status": "poisoned", "region": "HK", "latency_ms": 277, "speed_mbps": 40.1}),
+                "[AnyTLS]🇺🇸 US 01ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 01ᴬ", "status": "clean", "region": "US", "latency_ms": 631, "speed_mbps": 14.2}),
+                "[AnyTLS]🇨🇳 TW 01ᴬ": _compute_scores({"name": "[AnyTLS]🇨🇳 TW 01ᴬ", "status": "clean", "region": "TW", "latency_ms": 265, "speed_mbps": 51.8}),
+                "[AnyTLS]🇸🇬 SG 01ᴮ": _compute_scores({"name": "[AnyTLS]🇸🇬 SG 01ᴮ", "status": "clean", "region": "SG", "latency_ms": 331, "speed_mbps": 42.1}),
+                "[AnyTLS]🇯🇵 JP 01ᴬ": _compute_scores({"name": "[AnyTLS]🇯🇵 JP 01ᴬ", "status": "poisoned", "region": "JP", "latency_ms": 290, "speed_mbps": 21.0}),
+                "🇯🇵日本高速04|BGP|CUCM": _compute_scores({"name": "🇯🇵日本高速04|BGP|CUCM", "status": "clean", "region": "JP", "latency_ms": 443, "speed_mbps": 31.2}),
+                "[AnyTLS]🇹🇷 TR 01ᴮ": _compute_scores({"name": "[AnyTLS]🇹🇷 TR 01ᴮ", "status": "clean", "region": "TR", "latency_ms": 875, "speed_mbps": 14.0}),
+                "[AnyTLS]🇦🇷 AR 01ᴬ": _compute_scores({"name": "[AnyTLS]🇦🇷 AR 01ᴬ", "status": "clean", "region": "AR", "latency_ms": 947, "speed_mbps": 14.1}),
+                "🇨🇳台湾高速02|BGP|流媒体": _compute_scores({"name": "🇨🇳台湾高速02|BGP|流媒体", "status": "abnormal", "region": "TW", "latency_ms": 0, "speed_mbps": 0.0}),
+            },
+        })
+
+        base_prof = cfg["profiles"][0]
+        literal_metric_re = re.compile(r"\d+(?:\.\d+)?Mbps|\d+ms")
+        must_regex_groups = (G_RELAY_AUTO, "🇺🇸 美国-INFI", "⚡ 日常高速 · 自动", G_DOWNLOAD_AUTO)
+
+        # 1. Exhaustive ER-009 matrix: (emoji / ascii / nobadge) x (rulesets=0 / rulesets=1)
+        variants = [
+            ("emoji", {**base_prof, "badge_style": "emoji", "show_status_badge": True}),
+            ("ascii", {**base_prof, "badge_style": "ascii", "show_status_badge": True}),
+            ("nobadge", {**base_prof, "show_status_badge": False}),
+        ]
+        for label, prof in variants:
+            sr_names = [p["name"] for p in yaml.safe_load(compile_shadowrocket_yaml(store, prof, relay_mode="group")[0])["proxies"]]
+            for use_rs in (False, True):
+                conf = compile_shadowrocket_conf(store, prof, base_url="https://hub.example.internal/sr", use_remote_rulesets=use_rs)
+                # Extract exact [Proxy Group] section
+                pg_block = conf.split("[Proxy Group]", 1)[1].split("[Rule]", 1)[0]
+                assert not literal_metric_re.search(pg_block), f"ER-009 VIOLATION ({label}, rs={use_rs}): literal Mbps/ms found in [Proxy Group]:\n{pg_block}"
+
+                for gname in must_regex_groups:
+                    ln = next(l for l in pg_block.splitlines() if l.startswith(f"{gname} ="))
+                    assert "policy-regex-filter=" in ln, f"{gname} missing policy-regex-filter in {label}"
+                    rx = ln.split("policy-regex-filter=", 1)[1].strip()
+                    hits = [n for n in sr_names if re.search(rx, n)]
+                    assert hits, f"{gname} regex matched 0 nodes in {label}: {rx}"
+                    # Zero self-loop / zero abnormal leakage in all 4 dynamic pools
+                    assert not any(tok in n for n in hits for tok in ("UR-", "· Self", "· Res", "⚠️")), f"{gname} leaked excluded node in {label}: {hits}"
+                    if gname == G_RELAY_AUTO:
+                        assert not any(tok in n for n in hits for tok in ("JP", "日本", "TR", "AR")), f"Relay leaked JP/TR/AR in {label}: {hits}"
+                        assert any("US" in n for n in hits) and any("TW" in n for n in hits) and any("SG" in n for n in hits)
+
+        # 2. Unified front-relay region priority: HK -> US -> TW -> SG -> JP (US strictly before JP!)
+        clash_doc = yaml.safe_load(compile_clash_meta(store, base_prof)[0])
+        c_relay = next(g["proxies"] for g in clash_doc["proxy-groups"] if g["name"] == G_RELAY_AUTO)
+        idx_hk = next(i for i, m in enumerate(c_relay) if "HK" in m)
+        idx_us = next(i for i, m in enumerate(c_relay) if "US" in m)
+        idx_tw = next(i for i, m in enumerate(c_relay) if "TW" in m)
+        idx_sg = next(i for i, m in enumerate(c_relay) if "SG" in m)
+        idx_jp = next(i for i, m in enumerate(c_relay) if "JP" in m)
+        assert idx_hk < idx_us < idx_tw < idx_sg < idx_jp, f"Expected HK < US < TW < SG < JP in Clash relay, got {c_relay}"
+
+        sb_doc = json.loads(compile_singbox_json(store, base_prof, base_url="https://hub.example.internal/sr", sb_v14=True)[0])
+        sb_relay = next(o["outbounds"] for o in sb_doc["outbounds"] if o["tag"] == G_RELAY_AUTO)
+        assert next(i for i, m in enumerate(sb_relay) if "HK" in m) == 0
+        assert next(i for i, m in enumerate(sb_relay) if "US" in m) < next(i for i, m in enumerate(sb_relay) if "JP" in m)
+
+        # 3. Web UI notes FlClash / CMFA as Android primary & Karing dialer-proxy caveat
+        ui_html = render_web_ui("")
+        assert "FlClash" in ui_html and "CMFA" in ui_html and "dialer-proxy" in ui_html
+
+
 if __name__ == "__main__":
     run_tests()
     test_dynamic_country_auto_grouping_and_removal()
@@ -2471,4 +2600,5 @@ if __name__ == "__main__":
     test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit()
     test_er008_node_naming_format_and_flag_hijack_guard()
     test_v234_high_speed_download_cdn_isolation_and_5client_parity()
-    print("ALL V2.3.4 EXTENDED TESTS PASSED!")
+    test_v235_er009_shadowrocket_zero_literals_and_relay_region_order()
+    print("ALL V2.3.5 EXTENDED TESTS PASSED!")
