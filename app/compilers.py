@@ -55,7 +55,8 @@ G_MAIN = "🚀 节点选择"
 G_AI = "🤖 Google & AI (干净防送中)"
 G_UR = "🏠 家宽专线 (UR)"
 G_RELAY = "🔗 家宽前置中转"
-G_RELAY_ANYTLS = "🔗 AnyTLS 链式前置"
+G_RELAY_AUTO = "🔗 链式前置 · 自动"
+G_RELAY_ANYTLS = G_RELAY_AUTO  # backward-compatible alias
 # Single-country sticky pinning groups (strict fallback in Clash/Shadowrocket, high-tolerance non-interrupting urltest in Sing-box)
 G_US_STICKY = "🇺🇸 美国 · 粘性固定"
 G_JP_STICKY = "🇯🇵 日本 · 粘性固定"
@@ -217,6 +218,7 @@ def collect_profile_nodes(store: ConfigStore, profile: dict) -> tuple[list[dict]
         full_meta = dict(meta)
         full_meta["raw_name"] = raw_name
         full_meta["proxy_type"] = str(cp.get("type") or "").strip().lower()
+        full_meta["flow"] = str(cp.get("flow") or "").strip().lower()
         if a_entry:
             full_meta["audit"] = a_entry
         cp["_meta"] = full_meta
@@ -398,31 +400,45 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
     jp_ded = jp_clean if jp_clean else [n for n in airport_nodes if matches_region(n, "JP") and ("CUCM" in raw_of(n))]
     us_infi = rank_nodes([n for n in airport_nodes if matches_region(n, "US") and is_infini(n)], pinned_key="us_sticky")
 
-    # Dedicated AnyTLS front-relay pool (HK -> SG -> JP -> US -> other, sorted by speed/latency;
-    # HK Google-poisoned status is irrelevant for an encrypted front hop because the destination only sees the exit VPS IP)
-    def _anytls_relay_key(nm: str):
+    # Unified high-availability front-relay pool (shared by UR residential + self_hosted chained nodes):
+    # Tier 0: ALL non-abnormal upstream AnyTLS nodes (HK -> TW -> SG -> JP -> US -> other, by speed/latency)
+    # Tier 1: ALL non-abnormal upstream non-XTLS-Vision backups (HK -> TW -> SG -> JP -> US -> other)
+    # Note: Front-hop Google GeoIP status does NOT affect destination IP (the destination only sees the chained exit IP).
+    def _relay_region_ord(nm: str) -> int:
+        if matches_region(nm, "HK"):
+            return 0
+        if matches_region(nm, "TW"):
+            return 1
+        if matches_region(nm, "SG"):
+            return 2
+        if matches_region(nm, "JP"):
+            return 3
+        if matches_region(nm, "US"):
+            return 4
+        return 5
+
+    def _relay_sort_key(nm: str):
         meta = by_name.get(nm, {})
         a = meta.get("audit") or {}
         st = a.get("status", "unknown")
         is_abn = 1 if st == "abnormal" else 0
-        if matches_region(nm, "HK"):
-            reg_ord = 0
-        elif matches_region(nm, "SG"):
-            reg_ord = 1
-        elif matches_region(nm, "JP"):
-            reg_ord = 2
-        elif matches_region(nm, "US"):
-            reg_ord = 3
-        else:
-            reg_ord = 4
+        tier = 0 if is_infini(nm) else 1
         sp = float(a.get("download_mbps") or a.get("speed_mbps") or 0.0)
         lat = int(a.get("latency_ms") or 9999)
-        return (is_abn, reg_ord, -sp, lat, nm)
+        return (is_abn, tier, _relay_region_ord(nm), -sp, lat, nm)
 
     anytls_relay = sorted(
         _uniq(drop_abnormal([n for n in airport_nodes if is_infini(n)])),
-        key=_anytls_relay_key,
+        key=_relay_sort_key,
     )
+    non_vision_backups = sorted(
+        _uniq(drop_abnormal([
+            n for n in airport_nodes
+            if not is_infini(n) and "vision" not in str(by_name.get(n, {}).get("flow") or "").lower()
+        ])),
+        key=_relay_sort_key,
+    )
+    relay_pool = _uniq(anytls_relay + non_vision_backups) or _uniq(drop_abnormal(airport_nodes))
 
     self_hosted_ranked = rank_nodes(self_hosted_nodes)
     ur_ranked = rank_nodes(ur_nodes)
@@ -491,6 +507,7 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
         "pk": pk_nodes,
         "airport": rank_nodes(airport_nodes),
         "anytls_relay": _uniq(anytls_relay),
+        "relay_pool": _uniq(relay_pool),
         "sg_ded": _uniq(sg_ded),
         "jp_ded": _uniq(jp_ded),
         "us_infi": _uniq(us_infi),
@@ -724,17 +741,12 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
 
     proxies_out = []
     has_relay_needed = False
-    has_anytls_relay_needed = False
     for n in nodes:
         meta = n.get("_meta", {})
         cp = {k: v for k, v in n.items() if not k.startswith("_")}
-        if meta.get("use_relay"):
-            if meta.get("relay_filter") == "anytls" and cls["anytls_relay"]:
-                cp["dialer-proxy"] = G_RELAY_ANYTLS
-                has_anytls_relay_needed = True
-            elif cls["airport"]:
-                cp["dialer-proxy"] = G_RELAY
-                has_relay_needed = True
+        if meta.get("use_relay") and (cls["relay_pool"] or cls["airport"]):
+            cp["dialer-proxy"] = G_RELAY
+            has_relay_needed = True
         proxies_out.append(cp)
 
     def fallback_grp(name, p_list, url="https://www.gstatic.com/generate_204", expected=204):
@@ -878,8 +890,10 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
         + [G_MAIN]
         + pick([G_US_INFI, G_US, G_JP_DED, G_SG_DED, G_JP, G_SG, G_UK, G_KR] + dyn_group_names + [G_ALL])
     )
+    relay_auto_members = _uniq(cls["relay_pool"] + ["DIRECT"])
     relay_choices = _uniq(
-        pick([G_JP_STICKY, G_SG_STICKY, G_JP_DED, G_SG_DED, G_US_STICKY, G_US_INFI, G_JP, G_SG, G_HK, G_REG_AUTO])
+        ([G_RELAY_AUTO] if cls["relay_pool"] else [])
+        + pick([G_HK, G_TW, G_SG, G_JP, G_US, G_REG_AUTO, G_SG_STICKY, G_JP_STICKY, G_US_STICKY])
         + ["DIRECT"]
     )
 
@@ -889,8 +903,8 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
     ]
     if has_relay_needed:
         proxy_groups.append(select_grp(G_RELAY, relay_choices))
-    if has_anytls_relay_needed:
-        proxy_groups.append(fallback_grp(G_RELAY_ANYTLS, cls["anytls_relay"]))
+        if cls["relay_pool"]:
+            proxy_groups.append(fallback_grp(G_RELAY_AUTO, relay_auto_members))
     proxy_groups.extend(sub_groups)
 
     pr_domains = get_personal_rules(store)["direct_domains"] if profile.get("include_personal_rules", False) else []
@@ -973,7 +987,7 @@ def _pick_live_healthy_relay(store: ConfigStore, nodes: list[dict], cls: dict[st
                 return now_node
     except Exception:
         pass
-    for pool in (cls["sg_ded"], cls["jp_ded"], cls["sg_sticky"], cls["jp_sticky"], cls["sg"], cls["jp"], cls["airport"]):
+    for pool in (cls.get("relay_pool") or [], cls["sg_ded"], cls["jp_ded"], cls["sg_sticky"], cls["jp_sticky"], cls["sg"], cls["jp"], cls["airport"]):
         for name in pool:
             if name in safe_names:
                 return name
@@ -1009,18 +1023,13 @@ def compile_shadowrocket_yaml(store: ConfigStore, profile: dict, relay_mode: str
         if t in ("trojan", "tuic", "hysteria", "hysteria2", "anytls"):
             cp.pop("tls", None)
         if meta.get("use_relay") and relay_mode != "off":
-            if meta.get("relay_filter") == "anytls" and cls["anytls_relay"]:
-                if relay_mode == "group":
-                    cp["dialer-proxy"] = "🔗 ANYTLS 链式前置"
-                elif relay_mode == "node":
-                    cp["dialer-proxy"] = cls["anytls_relay"][0]
-                else:
-                    cp["dialer-proxy"] = relay_mode
-            elif relay_mode == "group":
+            if relay_mode == "group":
                 cp["dialer-proxy"] = G_RELAY
-            elif relay_mode == "node" and first_clean_node:
-                cp["dialer-proxy"] = first_clean_node
-            elif relay_mode not in ("group", "node"):
+            elif relay_mode == "node":
+                top_relay = (cls.get("relay_pool") or [None])[0] or first_clean_node
+                if top_relay:
+                    cp["dialer-proxy"] = top_relay
+            else:
                 cp["dialer-proxy"] = relay_mode
         proxies_out.append(cp)
 
@@ -1089,7 +1098,7 @@ def compile_shadowrocket_conf(
     SR_AI = "🤖 AI-GOOGLE"
     SR_UR = "🏠 家宽专线 (UR)"
     SR_RELAY = "🔗 家宽前置中转"
-    SR_RELAY_ANYTLS = "🔗 ANYTLS 链式前置"
+    SR_RELAY_AUTO = "🔗 链式前置 · 自动"
     SR_US_STICKY = "🇺🇸 美国 · 粘性固定"
     SR_JP_STICKY = "🇯🇵 日本 · 粘性固定"
     SR_SG_STICKY = "🇸🇬 新加坡 · 粘性固定"
@@ -1146,10 +1155,7 @@ def compile_shadowrocket_conf(
         if code in COUNTRY_BY_CODE
     ]
     sr_dyn_names = [gname for gname, _rx, _url in sr_dyn_defs]
-    sr_needs_anytls_relay = any(
-        n.get("_meta", {}).get("use_relay") and n.get("_meta", {}).get("relay_filter") == "anytls"
-        for n in sr_nodes
-    ) and bool(sr_cls.get("anytls_relay"))
+    sr_relay_explicit = [m for m in sr_cls.get("relay_pool", []) if "," not in m and "=" not in m]
 
     # Plan B: Home-selected node (PROXY) is the default for general overseas traffic so tapping any node on Home works immediately,
     # while 🤖 AI-GOOGLE stays independently pinned to a single clean node (🇺🇸 美国 · 粘性固定 -> [AnyTLS]🇺🇸 US 01ᴬ).
@@ -1174,13 +1180,15 @@ def compile_shadowrocket_conf(
         SR_ALL,
     ])
     sr_relay_members = _uniq([
-        SR_JP_STICKY,
-        SR_SG_STICKY,
-        SR_JP_DED,
-        SR_SG_DED,
-        SR_US_STICKY,
-        SR_JP,
+        *([SR_RELAY_AUTO] if sr_relay_explicit else []),
+        SR_HK,
+        SR_TW,
         SR_SG,
+        SR_JP,
+        SR_US,
+        SR_REG,
+        SR_SG_STICKY,
+        SR_JP_STICKY,
         "DIRECT",
     ])
 
@@ -1215,9 +1223,8 @@ def compile_shadowrocket_conf(
         re_alive_guard = r"^(?!.*(剩余|到期|INFI|無法|官網))"
 
     sr_is_compact = str(profile.get("node_name_style", "raw") or "raw").strip().lower() == "compact"
-    # SR-PR3-01: Always bind SR_RELAY_ANYTLS to explicit upstream AnyTLS members (sr_cls["anytls_relay"])
-    # so it can NEVER include non-AnyTLS, UR-, or self_hosted nodes (zero self-loop in both raw and compact modes!).
-    sr_anytls_explicit = [m for m in sr_cls.get("anytls_relay", []) if "," not in m and "=" not in m]
+    # SR-PR3-01 / v2.3.0: Explicit upstream members for unified SR_RELAY_AUTO (and compact SR_US_INFI/SR_REG)
+    # guarantees zero UR-/self_hosted self-loops and zero empty groups in both raw and compact modes!
     sr_us_infi_explicit = [m for m in sr_cls.get("us_infi", []) if "," not in m and "=" not in m]
     sr_reg_explicit = [m for m in sr_cls.get("reg_auto", []) if "," not in m and "=" not in m]
 
@@ -1258,8 +1265,8 @@ def compile_shadowrocket_conf(
         f"{SR_UR} = select, policy-regex-filter=(UR-|家宽|家寬|住宅|Residential)",
         f"{SR_RELAY} = select, {', '.join(sr_relay_members)}",
         *(
-            [f"{SR_RELAY_ANYTLS} = fallback, {', '.join(sr_anytls_explicit)}, url=https://www.gstatic.com/generate_204, interval=600, timeout=8"]
-            if (sr_needs_anytls_relay and sr_anytls_explicit)
+            [f"{SR_RELAY_AUTO} = fallback, {', '.join(sr_relay_explicit)}, DIRECT, url=https://www.gstatic.com/generate_204, interval=600, timeout=8"]
+            if sr_relay_explicit
             else []
         ),
         f"{SR_US_STICKY} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={re_us_clean}",
@@ -1556,11 +1563,10 @@ def compile_singbox_json(
             if ob:
                 base_airport_obs.append(ob)
     airport_valid_tags = {o["tag"] for o in base_airport_obs}
-    concrete_relay_candidates = (
-        cls["jp_sticky"] + cls["sg_sticky"] + cls["jp_ded"] + cls["sg_ded"] + cls["us_sticky"] + cls["airport"]
+    unified_relay_candidates = (
+        cls["relay_pool"] + cls["sg_sticky"] + cls["jp_sticky"] + cls["us_sticky"] + cls["airport"]
     )
-    concrete_relay_tag = next((t for t in concrete_relay_candidates if t in airport_valid_tags), None)
-    anytls_concrete_relay_tag = next((t for t in cls["anytls_relay"] if t in airport_valid_tags), None)
+    unified_concrete_relay_tag = next((t for t in unified_relay_candidates if t in airport_valid_tags), None)
 
     node_outbounds = list(base_airport_obs)
     has_relay = False
@@ -1568,10 +1574,7 @@ def compile_singbox_json(
         meta = n.get("_meta", {})
         if not meta.get("use_relay"):
             continue
-        if meta.get("relay_filter") == "anytls":
-            detour = anytls_concrete_relay_tag or concrete_relay_tag
-        else:
-            detour = concrete_relay_tag
+        detour = unified_concrete_relay_tag
         if detour:
             has_relay = True
         ob = _proxy_to_singbox_outbound(n, detour_tag=detour, no_anytls=no_anytls)
@@ -1667,8 +1670,10 @@ def compile_singbox_json(
         + [G_MAIN]
         + pick([G_US_INFI, G_US, G_JP_DED, G_SG_DED, G_JP, G_SG, G_UK, G_KR] + sb_dyn_names + [G_ALL])
     )
+    sb_relay_pool = flt(cls["relay_pool"])
     relay_choices = _uniq(
-        pick([G_JP_STICKY, G_SG_STICKY, G_JP_DED, G_SG_DED, G_US_STICKY, G_US_INFI, G_JP, G_SG, G_HK, G_REG_AUTO])
+        ([G_RELAY_AUTO] if sb_relay_pool else [])
+        + pick([G_HK, G_TW, G_SG, G_JP, G_US, G_REG_AUTO, G_SG_STICKY, G_JP_STICKY, G_US_STICKY])
         + ["DIRECT"]
     )
 
@@ -1678,6 +1683,8 @@ def compile_singbox_json(
     ]
     if has_relay:
         outbounds.append(sb_select(G_RELAY, relay_choices))
+        if sb_relay_pool:
+            outbounds.append(sb_sticky_urltest(G_RELAY_AUTO, sb_relay_pool))
     outbounds.extend(sub_groups)
     outbounds.extend(node_outbounds)
     outbounds.append({"type": "direct", "tag": "DIRECT"})
@@ -1967,7 +1974,12 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
     valid_ai = sub_names | set(ur_list) | set(self_hosted_list) | {G_MAIN}
     ai_first = _resolve_ai_first_choice(profile, cls, valid_ai, G_MAIN)
     ai_choices = _uniq(ai_first + pick([G_US_STICKY, G_JP_STICKY, G_SG_STICKY, G_UR]) + ur_list + self_hosted_list + [G_MAIN] + pick([G_US, G_JP, G_SG, G_UK, G_KR] + sf_dyn_names + [G_ALL]))
-    relay_choices = _uniq(pick([G_JP_STICKY, G_SG_STICKY, G_JP, G_SG, G_HK, G_REG_AUTO]) + ["DIRECT"])
+    sf_relay_pool = flt(cls["relay_pool"])
+    relay_choices = _uniq(
+        ([G_RELAY_AUTO] if sf_relay_pool else [])
+        + pick([G_HK, G_TW, G_SG, G_JP, G_US, G_REG_AUTO, G_SG_STICKY, G_JP_STICKY])
+        + ["DIRECT"]
+    )
 
     top_groups = [
         f"{G_MAIN} = select, {', '.join(main_choices)}",
@@ -1975,6 +1987,8 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
     ]
     if has_relay:
         top_groups.append(f"{G_RELAY} = select, {', '.join(relay_choices)}")
+        if sf_relay_pool:
+            top_groups.append(f"{G_RELAY_AUTO} = fallback, {', '.join(sf_relay_pool)}, DIRECT, url={sf_probe}, interval=600, timeout=8")
 
     tok = profile.get("token", "")
     lines: list[str] = []

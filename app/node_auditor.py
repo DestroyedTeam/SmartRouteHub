@@ -513,6 +513,7 @@ class NodeAuditor:
                 "custom_group": custom_group,
                 "relay_filter": str(relay_filter or "").strip().lower(),
                 "proxy_type": str(cp.get("type") or "").strip().lower(),
+                "flow": str(cp.get("flow") or "").strip().lower(),
             }
             nodes.append(cp)
 
@@ -578,32 +579,35 @@ class NodeAuditor:
             airport_nodes_list = [n for n in all_nodes if not n["_audit_meta"]["is_custom"]]
             airport_names = [n["name"] for n in airport_nodes_list]
 
-            def _anytls_relay_rank(n: dict) -> tuple[int, str]:
+            def _unified_relay_rank(n: dict) -> tuple[int, int, str]:
                 nm = n["name"]
+                meta = n["_audit_meta"]
+                is_anytls = meta.get("proxy_type") == "anytls" or "anytls" in nm.lower()
+                is_vision = "vision" in str(meta.get("flow") or "").lower()
+                tier = 0 if is_anytls else (2 if is_vision else 1)
                 if "HK" in nm or "香港" in nm:
-                    return (0, nm)
-                if "SG" in nm or "新加坡" in nm:
-                    return (1, nm)
-                if "JP" in nm or "日本" in nm:
-                    return (2, nm)
-                if "US" in nm or "美国" in nm:
-                    return (3, nm)
-                return (4, nm)
+                    reg = 0
+                elif "TW" in nm or "台湾" in nm or "台灣" in nm:
+                    reg = 1
+                elif "SG" in nm or "新加坡" in nm:
+                    reg = 2
+                elif "JP" in nm or "日本" in nm:
+                    reg = 3
+                elif "US" in nm or "美国" in nm or "美國" in nm:
+                    reg = 4
+                else:
+                    reg = 5
+                return (tier, reg, nm)
 
-            anytls_relay_pool = [
+            # Unified high-availability AUDIT-RELAY: all AnyTLS (HK->TW->SG->JP->US->other) -> non-Vision backups -> DIRECT
+            non_vision_relays = [
                 n["name"]
                 for n in sorted(
-                    [
-                        n for n in airport_nodes_list
-                        if n["_audit_meta"].get("proxy_type") == "anytls" or "anytls" in n["name"].lower()
-                    ],
-                    key=_anytls_relay_rank,
+                    [n for n in airport_nodes_list if "vision" not in str(n["_audit_meta"].get("flow") or "").lower()],
+                    key=_unified_relay_rank,
                 )
             ]
-            relay_pool = [
-                n for n in airport_names
-                if any(k in n for k in ("日本高速", "日本专线", "新加坡", "JP", "SG", "US"))
-            ] or airport_names
+            relay_pool = non_vision_relays or airport_names
 
             proxies_clean = []
             listeners = []
@@ -614,11 +618,8 @@ class NodeAuditor:
             for idx, n in enumerate(all_nodes):
                 meta = n["_audit_meta"]
                 cp = {k: v for k, v in n.items() if not k.startswith("_")}
-                if meta["use_relay"]:
-                    if meta.get("relay_filter") == "anytls" and anytls_relay_pool:
-                        cp["dialer-proxy"] = "AUDIT-RELAY-ANYTLS"
-                    elif relay_pool:
-                        cp["dialer-proxy"] = "AUDIT-RELAY"
+                if meta["use_relay"] and relay_pool:
+                    cp["dialer-proxy"] = "AUDIT-RELAY"
                 proxies_clean.append(cp)
                 pt = base_port + idx
                 listeners.append({
@@ -649,24 +650,12 @@ class NodeAuditor:
                 "proxy-groups": [
                     {
                         "name": "AUDIT-RELAY",
-                        "type": "url-test",
-                        "proxies": relay_pool[:12] if relay_pool else ["DIRECT"],
+                        "type": "fallback",
+                        "proxies": (relay_pool[:40] + ["DIRECT"]) if relay_pool else ["DIRECT"],
                         "url": "https://www.gstatic.com/generate_204",
                         "interval": 300,
                         "timeout": 5000,
-                    },
-                    *(
-                        [{
-                            "name": "AUDIT-RELAY-ANYTLS",
-                            "type": "fallback",
-                            "proxies": anytls_relay_pool[:12],
-                            "url": "https://www.gstatic.com/generate_204",
-                            "interval": 300,
-                            "timeout": 5000,
-                        }]
-                        if anytls_relay_pool
-                        else []
-                    ),
+                    }
                 ],
                 "listeners": listeners,
                 "rules": ["MATCH,DIRECT"],

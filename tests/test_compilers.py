@@ -1413,7 +1413,8 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
     import requests
 
     from app.compilers import (
-        G_RELAY_ANYTLS,
+        G_RELAY,
+        G_RELAY_AUTO,
         _decorate_node_name,
         classify_nodes,
         collect_profile_nodes,
@@ -1617,12 +1618,19 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         c_proxies = {p["name"]: p for p in c_doc["proxies"]}
         fr_disp = "✅ 🇫🇷 SelfHosted-FR-Reality · 82Mbps"
         assert fr_disp in c_proxies
-        assert c_proxies[fr_disp].get("dialer-proxy") == G_RELAY_ANYTLS
+        # v2.3.0 Unified Relay: BOTH self_hosted FR and UR-US share ONE unified G_RELAY -> G_RELAY_AUTO fallback pool!
+        assert c_proxies[fr_disp].get("dialer-proxy") == G_RELAY
+        assert c_proxies["🇺🇸 UR-US-ATT-Austin"].get("dialer-proxy") == G_RELAY
         assert c_proxies[fr_disp]["reality-opts"].get("support-x25519mlkem768") is True
-        assert G_RELAY_ANYTLS in c_grps and c_grps[G_RELAY_ANYTLS]["type"] == "fallback"
-        # AnyTLS relay group prioritizes HK AnyTLS first and contains ONLY AnyTLS nodes (zero Liangxin trojan/vless/ss!)
-        assert c_grps[G_RELAY_ANYTLS]["proxies"][0].startswith("🔴CN [AnyTLS]🇭🇰 HK")
-        assert all("[AnyTLS]" in m for m in c_grps[G_RELAY_ANYTLS]["proxies"])
+        assert G_RELAY in c_grps and c_grps[G_RELAY]["proxies"][0] == G_RELAY_AUTO
+        assert G_RELAY_AUTO in c_grps and c_grps[G_RELAY_AUTO]["type"] == "fallback"
+        ra_members = c_grps[G_RELAY_AUTO]["proxies"]
+        # Prioritizes AnyTLS HK -> TW -> SG -> JP -> US, includes non-Vision backups, excludes XTLS-Vision, ends with DIRECT!
+        assert ra_members[0].startswith("🔴CN [AnyTLS]🇭🇰 HK")
+        assert ra_members[-1] == "DIRECT"
+        assert len(ra_members) >= 12, f"Expected rich multi-node backup pool, got {len(ra_members)}"
+        assert not any("BGP|CUCM" in m for m in ra_members), "XTLS-Vision nodes must be excluded from unified relay pool"
+        assert fr_disp not in ra_members and "🇺🇸 UR-US-ATT-Austin" not in ra_members
         # Self-hosted FR is grouped in 🇫🇷 法国节点, NOT in 🏠 家宽专线 (UR)
         assert "🇫🇷 法国节点" in c_grps and fr_disp in c_grps["🇫🇷 法国节点"]["proxies"]
         assert fr_disp not in c_grps[G_UR]["proxies"]
@@ -1640,7 +1648,6 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         f_txt, _ = compile_clash_meta(store, frnd)
         assert "SelfHosted-FR-Reality" not in f_txt
         assert "my-vps-billing.example" not in f_txt
-        assert G_RELAY_ANYTLS not in f_txt
 
         # Surfboard: zero REJECT-NO-DROP, valid REJECT, anti-fraud DIRECT, zero OOM CN bloat
         sf_txt, _ = compile_surfboard_conf(store, pers, base_url="https://hub.example.internal/sr")
@@ -1649,24 +1656,27 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sf_txt
         assert "cn-site-0.example.cn" not in sf_txt
 
-        # Shadowrocket YAML & Conf: explicit upstream AnyTLS members in 🔗 ANYTLS 链式前置 (zero self-loop in raw & compact!)
+        # Shadowrocket YAML & Conf: unified G_RELAY -> explicit 🔗 链式前置 · 自动 (+ DIRECT, zero self-loop in raw & compact!)
         sr_yaml = yaml.safe_load(compile_shadowrocket_yaml(store, pers, relay_mode="group")[0])
         sr_fr = next(p for p in sr_yaml["proxies"] if "SelfHosted-FR-Reality" in p["name"])
-        assert sr_fr.get("dialer-proxy") == "🔗 ANYTLS 链式前置"
+        sr_ur = next(p for p in sr_yaml["proxies"] if "UR-US-ATT-Austin" in p["name"])
+        assert sr_fr.get("dialer-proxy") == G_RELAY and sr_ur.get("dialer-proxy") == G_RELAY
         sr_conf = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr")
-        sr_anytls_line = next(ln for ln in sr_conf.splitlines() if ln.startswith("🔗 ANYTLS 链式前置 = fallback,"))
-        assert "policy-regex-filter" not in sr_anytls_line
-        assert "SelfHosted-FR-Reality" not in sr_anytls_line and "UR-" not in sr_anytls_line
+        sr_relay_sel = next(ln for ln in sr_conf.splitlines() if ln.startswith(f"{G_RELAY} = select,"))
+        assert f"{G_RELAY} = select, {G_RELAY_AUTO}," in sr_relay_sel
+        sr_relay_auto = next(ln for ln in sr_conf.splitlines() if ln.startswith(f"{G_RELAY_AUTO} = fallback,"))
+        assert "policy-regex-filter" not in sr_relay_auto and ", DIRECT," in sr_relay_auto
+        assert "SelfHosted-FR-Reality" not in sr_relay_auto and "UR-" not in sr_relay_auto and "BGP|CUCM" not in sr_relay_auto
         assert "DOMAIN-SUFFIX,dmit.io,DIRECT" in sr_conf
         assert "cn-site-0.example.cn" not in sr_conf
 
         # SR-PR3-01: Shadowrocket compact mode must NEVER self-loop or produce 0-node SR_US_INFI / SR_REG!
         pers_compact = {**pers, "node_name_style": "compact"}
         sr_conf_comp = compile_shadowrocket_conf(store, pers_compact, base_url="https://hub.example.internal/sr")
-        sr_anytls_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("🔗 ANYTLS 链式前置 = fallback,"))
-        assert "policy-regex-filter" not in sr_anytls_comp
-        assert "UR-" not in sr_anytls_comp and "Gravelines" not in sr_anytls_comp
-        assert "HongKong" in sr_anytls_comp
+        sr_relay_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith(f"{G_RELAY_AUTO} = fallback,"))
+        assert "policy-regex-filter" not in sr_relay_comp and ", DIRECT," in sr_relay_comp
+        assert "UR-" not in sr_relay_comp and "Gravelines" not in sr_relay_comp
+        assert "HongKong" in sr_relay_comp
         sr_us_infi_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("🇺🇸 美国-INFI = url-test,"))
         sr_reg_comp = next(ln for ln in sr_conf_comp.splitlines() if ln.startswith("⚡ 日常高速 · 自动 = url-test,"))
         assert "policy-regex-filter" not in sr_us_infi_comp and "SanJose" in sr_us_infi_comp
@@ -1700,11 +1710,13 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         # Restore config without extra trojan node
         store.save_config(cfg)
 
-        # Sing-box JSON: concrete AnyTLS HK leaf detour + dns_direct bypass + zero OOM bloat + no Mihomo-only key
+        # Sing-box JSON: unified concrete AnyTLS HK leaf detour for BOTH self_hosted FR & UR-US + dns_direct bypass + zero OOM bloat
         sb_doc = json.loads(compile_singbox_json(store, pers, base_url="https://hub.example.internal/sr", sb_v14=True)[0])
         sb_obs = {o["tag"]: o for o in sb_doc["outbounds"]}
         assert sb_obs[fr_disp]["detour"].startswith("🔴CN [AnyTLS]🇭🇰 HK")
+        assert sb_obs["🇺🇸 UR-US-ATT-Austin"]["detour"] == sb_obs[fr_disp]["detour"]
         assert sb_obs[sb_obs[fr_disp]["detour"]]["type"] == "anytls"
+        assert G_RELAY_AUTO in sb_obs and sb_obs[G_RELAY]["default"] == G_RELAY_AUTO
         assert "support-x25519mlkem768" not in json.dumps(sb_obs[fr_disp])
         assert any("dmit.io" in r.get("domain_suffix", []) for r in sb_doc["dns"]["rules"] if r.get("server") == "dns_direct")
         assert "cn-site-0.example.cn" not in json.dumps(sb_doc)
@@ -1790,9 +1802,13 @@ def test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit():
         assert active_sp["max"] == 1, f"Expected strictly serial speed test (max=1), observed max={active_sp['max']}"
         aud_doc = captured_mihomo_cfg["doc"]
         aud_groups = {g["name"]: g for g in aud_doc["proxy-groups"]}
-        assert "AUDIT-RELAY-ANYTLS" in aud_groups and aud_groups["AUDIT-RELAY-ANYTLS"]["proxies"][0].startswith("[AnyTLS]🇭🇰 HK")
+        assert "AUDIT-RELAY" in aud_groups and aud_groups["AUDIT-RELAY"]["type"] == "fallback"
+        ar_proxies = aud_groups["AUDIT-RELAY"]["proxies"]
+        assert ar_proxies[0].startswith("[AnyTLS]🇭🇰 HK") and ar_proxies[-1] == "DIRECT"
+        assert not any("BGP|CUCM" in m for m in ar_proxies)
         aud_fr = next(p for p in aud_doc["proxies"] if p["name"] == "🇫🇷 SelfHosted-FR-Reality")
-        assert aud_fr.get("dialer-proxy") == "AUDIT-RELAY-ANYTLS"
+        aud_ur = next(p for p in aud_doc["proxies"] if p["name"] == "🇺🇸 UR-US-ATT-Austin")
+        assert aud_fr.get("dialer-proxy") == "AUDIT-RELAY" and aud_ur.get("dialer-proxy") == "AUDIT-RELAY"
 
 
 if __name__ == "__main__":
