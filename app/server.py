@@ -43,8 +43,8 @@ def redact_log_text(msg: str) -> str:
 def apply_sub_query_overrides(prof: dict, qs: dict) -> dict:
     """Apply explicit query overrides with deterministic precedence (SR-F03 / SR-F07):
     - `speed_tag=1|true` / `speed_tag=0|false` explicitly wins over `stable=1|true`.
-    - `badge_style=ascii|emoji` selects ASCII `[OK]/[CN]/[WARN]` vs default emoji badges.
-    - `name_style=compact|raw` switches between formatted compact names (`🇫🇷 FR · Gravelines · 82Mbps · P76`) and raw upstream names.
+    - `badge_style=ascii|emoji` selects ASCII `[OK]/[RISK]/[WARN]` vs default flag-safe emoji badges (`✅`/`🔴送中`/`⚠️`).
+    - `name_style=compact|raw` switches between default ER-008 formatted compact names (`✅ 🇯🇵 JP 01 · 31Mbps · 443ms`) and raw upstream names.
     """
     eff = dict(prof)
     speed_raw = str((qs.get("speed_tag") or [""])[0]).strip().lower()
@@ -519,6 +519,19 @@ def make_handler(app: SmartRouteServer):
                             return p
                     return None
                 res = app.store.update(_tog_sp)
+                self._send_json(200, {"ok": bool(res), "profile": res})
+                return
+
+            if path.startswith("/api/profiles/") and path.endswith("/toggle-name-style"):
+                pid = path[len("/api/profiles/"):-len("/toggle-name-style")]
+                def _tog_ns(cfg):
+                    for p in cfg.get("profiles", []):
+                        if p["id"] == pid:
+                            cur = str(p.get("node_name_style") or "compact").strip().lower()
+                            p["node_name_style"] = "raw" if cur != "raw" else "compact"
+                            return p
+                    return None
+                res = app.store.update(_tog_ns)
                 self._send_json(200, {"ok": bool(res), "profile": res})
                 return
 

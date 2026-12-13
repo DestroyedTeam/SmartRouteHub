@@ -331,7 +331,7 @@ def render_web_ui(base_path: str) -> str:
       <div class="brand">
         <div class="brand-mark">SR</div>
         <div>
-          <h1>SmartRoute Hub <span class="pill ok">v2.3.2 全量预解析与退避体检引擎</span></h1>
+          <h1>SmartRoute Hub <span class="pill ok">v2.3.3 清爽英文缩写命名与零旗标劫持引擎</span></h1>
           <div class="brand-sub" id="baseInfo">加载中...</div>
         </div>
       </div>
@@ -790,10 +790,12 @@ function renderSubscriptions() {{
   const hasUr = (prof.include_custom_groups || []).includes('ur_residential');
   const aiDef = prof.ai_google_default || 'us_sticky';
   const showSpeed = prof.show_speed_in_name !== false;
+  const isCompactName = (prof.node_name_style || 'compact').toLowerCase() !== 'raw';
   document.getElementById('profileMeta').innerHTML = `
     <span class="pill ${{prof.include_personal_rules ? 'ok' : 'neutral'}}">${{prof.include_personal_rules ? '含个人直连与 Colab 隧道' : '纯净共享版（0 隐私泄露）'}}</span>
     <span class="pill ${{hasUr ? 'ok' : 'warn'}}">${{hasUr ? '已启用 UR 家宽' : '未启用 UR 家宽'}}</span>
-    <span class="pill ${{showSpeed ? 'ok' : 'neutral'}}">${{showSpeed ? '节点名含 ✅/🔴 与 Mbps 测速' : '已关闭速率后缀（保留 ✅/🔴CN/⚠️ 状态标记）'}}</span>
+    <span class="pill ${{isCompactName ? 'ok' : 'neutral'}}">${{isCompactName ? '清爽英文缩写命名（JP 01）' : '原始机场节点名（raw）'}}</span>
+    <span class="pill ${{showSpeed ? 'ok' : 'neutral'}}">${{showSpeed ? '节点名含 ✅/🔴送中 与 Mbps · ms 实测' : '已关闭速率/延迟后缀（保留 ✅/🔴送中/⚠️ 状态标记）'}}</span>
     <div class="row" style="gap:6px;">
       <span class="muted">AI/Google 粘性出口:</span>
       <select style="width:auto;padding:4px 8px;font-size:12px;" onchange="setAiDefault('${{prof.id}}', this.value)">
@@ -807,7 +809,8 @@ function renderSubscriptions() {{
         <option value="follow_main" ${{aiDef==='follow_main'?'selected':''}}>🚀 跟随主选择</option>
       </select>
     </div>
-    <button class="sec sm" onclick="toggleSpeedTag('${{prof.id}}')">${{showSpeed ? '隐藏带宽标签' : '开启带宽标签'}}</button>
+    <button class="sec sm" onclick="toggleNameStyle('${{prof.id}}')">${{isCompactName ? '切回原始节点名' : '启用清爽命名'}}</button>
+    <button class="sec sm" onclick="toggleSpeedTag('${{prof.id}}')">${{showSpeed ? '隐藏带宽与延迟' : '开启带宽与延迟'}}</button>
     <button class="sec sm" onclick="toggleProfileUr('${{prof.id}}')">${{hasUr ? '关闭 UR 家宽' : '开启 UR 家宽'}}</button>
     <button class="sec sm" onclick="toggleProfilePk('${{prof.id}}')">${{prof.include_pakistan ? '关闭巴基斯坦' : '开启巴基斯坦'}}</button>
   `;
@@ -816,7 +819,7 @@ function renderSubscriptions() {{
   const allCards = [
     {{ plat: ['ios','android','desktop'], tag: '自动适配', title: '⚡ 万能自动识别订阅', desc: '按客户端 UA 自动输出 Clash / Shadowrocket / Surfboard / Hiddify / Sing-box', url: `${{baseUrl}}/sub/${{tok}}` }},
     {{ plat: ['desktop','android'], tag: 'macOS / Win / Android', title: '🖥️ Clash Party / Verge / Mihomo / FlClash', desc: '完整 Mihomo YAML：无死锁 DoH + 动态干净粘性 fallback + 实测带宽标签', url: `${{baseUrl}}/sub/${{tok}}/clash.yaml` }},
-    {{ plat: ['ios','android','desktop'], tag: '全平台推荐', title: '📱 Karing（iOS / Android / 桌面）', desc: '默认含 ✅/🔴 与 Mbps 测速，全兼容 AnyTLS + Hysteria2 + UR 家宽（可选 ?stable=1 或 ?badge_style=ascii）', url: `${{baseUrl}}/sub/${{tok}}/karing.yaml` }},
+    {{ plat: ['ios','android','desktop'], tag: '全平台推荐', title: '📱 Karing（iOS / Android / 桌面）', desc: '默认清爽英文缩写命名 + ✅/🔴送中 + Mbps · ms 实测（可选 ?name_style=raw / ?stable=1 / ?badge_style=ascii）', url: `${{baseUrl}}/sub/${{tok}}/karing.yaml` }},
     {{ plat: ['ios'], tag: 'iOS 小火箭 · 节点', title: '🚀 Shadowrocket 聚合订阅', desc: '自动打标 ✅ 干净节点与 Mbps 带宽，刷新订阅即同步最新干净池', url: `${{baseUrl}}/sub/${{tok}}/shadowrocket.yaml` }},
     {{ plat: ['ios'], tag: 'iOS 小火箭 · 规则', title: '⚙️ Shadowrocket 远程配置 (.conf)', desc: '方案 B（首页 PROXY + AI 自动粘性美国 ^✅ 动态正则，一次导入免维护）', url: `${{baseUrl}}/sub/${{tok}}/shadowrocket.conf?rulesets=1` }},
     {{ plat: ['android'], tag: 'Android Surfboard', title: '🏄 Surfboard 托管配置 (.conf)', desc: '自带 6h #!MANAGED-CONFIG 自动更新 + 粘性 fallback + 防送中规则', url: `${{baseUrl}}/sub/${{tok}}/surfboard.conf` }},
@@ -1022,7 +1025,8 @@ async function toggleCustom(id, field) {{ await api('/api/custom-proxies/' + id 
 async function delCustom(id) {{ if (!confirm('确认删除该自定义节点？')) return; await api('/api/custom-proxies/' + id, {{method:'DELETE'}}); toast('已删除'); loadState(); }}
 async function toggleProfileUr(pid) {{ await api('/api/profiles/' + pid + '/toggle-group', {{method:'POST', body: JSON.stringify({{group:'ur_residential'}})}}); loadState(); }}
 async function toggleProfilePk(pid) {{ await api('/api/profiles/' + pid + '/toggle-pakistan', {{method:'POST', body:'{{}}'}}); loadState(); }}
-async function toggleSpeedTag(pid) {{ await api('/api/profiles/' + pid + '/toggle-speed-tag', {{method:'POST', body:'{{}}'}}); toast('已切换节点名带宽标签，刷新订阅即生效'); loadState(); }}
+async function toggleSpeedTag(pid) {{ await api('/api/profiles/' + pid + '/toggle-speed-tag', {{method:'POST', body:'{{}}'}}); toast('已切换节点名带宽与延迟标签，刷新订阅即生效'); loadState(); }}
+async function toggleNameStyle(pid) {{ await api('/api/profiles/' + pid + '/toggle-name-style', {{method:'POST', body:'{{}}'}}); toast('已切换节点命名风格（清爽 / 原始），刷新订阅即生效'); loadState(); }}
 async function setAiDefault(pid, val) {{ await api('/api/profiles/' + pid + '/ai-default', {{method:'POST', body: JSON.stringify({{ai_google_default: val}})}}); toast('已更新 AI/Google 粘性默认出口'); loadState(); }}
 
 async function addCustomProxies() {{

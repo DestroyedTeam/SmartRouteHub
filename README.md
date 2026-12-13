@@ -17,7 +17,7 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
   - **Dynamic 35+ Country Auto-Grouping**: Automatically creates per-country `url-test` groups across Clash, Shadowrocket, Sing-box, and Surfboard whenever upstreams add new countries (e.g. Germany, Netherlands, Canada, Turkey, Argentina), and drops empty groups cleanly with zero dangling references.
 - **Automated 8-Hour Full-Fleet Node Auditor (`app/node_auditor.py`)**
   - Spins up an isolated ephemeral `mihomo` listener pool to audit every node independently.
-  - **Authoritative Google GeoIP Check**: Queries `policies.google.com/terms?hl=en` (`Country version`) with retries to separate **Clean (`✅`)**, **China-Poisoned (`🔴CN`)**, and **Abnormal (`⚠️`)** nodes.
+  - **Authoritative Google GeoIP Check**: Queries `policies.google.com/terms?hl=en` (`Country version`) with retries to separate **Clean (`✅`)**, **China-Poisoned (`🔴送中`, flag-safe with zero `CN` hijack)**, and **Abnormal (`⚠️`)** nodes.
   - **Top-12 Global Service Unlock Matrix**: Parallel per-node checks for **Google, Gemini, AI Studio, ChatGPT, Claude, OpenCode, YouTube, Netflix, Disney+, GitHub, X/Twitter, and Perplexity**.
   - **100% Coverage Multi-Tier Cloudflare Benchmark & 3-Attempt Exponential Backoff**: Runs with balanced default `site.speed_test_concurrency: 4` (configurable `1..8`, ~1.5–2 min full-fleet reference sweep) and 3-attempt exponential backoff across probes, speed tests, and a dedicated low-concurrency `retry_abnormal` recovery pass before declaring any node `⚠️ abnormal`; uses DNSPod DoH (`120.53.53.53`) for proxy hostname resolution to avoid AliDNS empty-NOERROR false positives on ECS.
   - **Sticky Single-Country Fallback + Hysteresis Pinning**: Pins the #1 clean node per country (`🇺🇸 / 🇯🇵 / 🇸🇬`) with a composite-score hysteresis margin so AI/Google sessions stay on a single stable exit IP and only fail over if the primary dies.
@@ -25,7 +25,7 @@ Self-hosted multi-client proxy subscription compiler, automated Google GeoIP ant
   | Client / Platform | Endpoint | Highlights |
   |---|---|---|
   | **Clash Party / Verge / Mihomo / FlClash** | `/sub/<token>/clash.yaml` | DNS deadlock-free DoH (`proxy-server-nameserver` + `respect-rules`), explicit Google/AI QUIC policy, sticky `fallback` groups, `profile-update-interval: 6` |
-  | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Full `✅ / 🔴CN / ⚠️` badges + `· XXMbps` bandwidth by default; optional `?stable=1` / `?speed_tag=0`, `?badge_style=ascii`, or `?name_style=compact` (`✅ 🇫🇷 FR · Gravelines · 82Mbps · P76`) |
+  | **Karing (iOS / Android / Desktop)** | `/sub/<token>/karing.yaml` | Default ER-008 clean English ISO naming + `✅ / 🔴送中 / ⚠️` + `Mbps · ms` (`✅ 🇯🇵 JP 01 · 31Mbps · 443ms`, `✅ 🇫🇷 FR · Self · 14Mbps · 1236ms`); optional `?name_style=raw`, `?stable=1` / `?speed_tag=0`, or `?badge_style=ascii` (`[OK]/[RISK]/[WARN]`) |
   | **Shadowrocket (iOS)** | `/sub/<token>/shadowrocket.yaml` + `/shadowrocket.conf` | Plan B (`🚀 节点选择` follows home `PROXY`), dynamic `^✅` zero-maintenance regex groups, remote `RULE-SET` endpoints |
   | **Sing-box 1.12+ (SFI / SFA) & Hiddify** | `/sub/<token>/singbox.json` | Concrete-leaf residential `detour` (Hiddify-safe), native `geoip-cn.srs`, `urltest` sticky groups (`tolerance: 500`, `interrupt_exist_connections: false`) |
   | **Surfboard (Android)** | `/sub/<token>/surfboard.conf` | Managed config (`#!MANAGED-CONFIG interval=21600`), auto-skips unsupported protocols |
