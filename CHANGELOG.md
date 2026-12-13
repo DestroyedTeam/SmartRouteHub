@@ -2,6 +2,15 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.3.3] - 2026-12-13
+
+### Changed
+- **ER-008 Standardized Node Naming as Default (`app/compilers.py`, `app/server.py`, `app/web_ui.py`)**: Switched default `node_name_style` from `raw` to ER-008 `compact` across all 5 client compilers (Clash/Karing, Shadowrocket, Surfboard, Sing-box, URI). Strips protocol tags (`[AnyTLS]`) and ISP/marketing noise (`BGP|CUCM`, `CMCU`, `CTCU`, `流媒体`, `高速`, `专线`, `0.5x`, `ᴬ`/`ᴮ`), normalizes every node to flag + English ISO country abbreviation + quality-ranked sequence (`✅ 🇯🇵 JP 01 · 31Mbps · 443ms`, `✅ 🇫🇷 FR · Self · 14Mbps · 1236ms`, `✅ 🇰🇷 KR · UR-01 · 5.3Mbps · 2594ms`), keeps measured bandwidth (`Mbps`) and latency (`ms`, omitting `0ms`), and fits cleanly on a single line in iOS Shadowrocket. Legacy raw airport names remain available via `?name_style=raw` or the new Web UI toggle (`POST /api/profiles/<id>/toggle-name-style`).
+
+### Fixed
+- **Shadowrocket 🇨🇳 Country Flag Hijacking (`app/compilers.py`)**: Replaced `🔴CN` with `🔴送中` (and ASCII `[CN]` with `[RISK]`) so Shadowrocket no longer parses `CN` inside poisoned node names as China and overwrites the left circular flag icon of JP/US/HK/SG/UK nodes with 🇨🇳.
+- **Shadowrocket Compact No-Badge Fallback Guard (`app/compilers.py`)**: When `node_name_style=compact` runs with `show_status_badge=False` or before the first ECS audit completes, sticky/dedicated groups emit explicit classified members (with clean ISO regex fallback) instead of legacy raw-only `[AnyTLS]`/`BGP|CUCM` regexes, preventing 0-node groups; dynamic country groups are also exposed in `🤖 AI-GOOGLE`.
+
 ## [2.3.2] - 2026-12-13
 
 ### Fixed

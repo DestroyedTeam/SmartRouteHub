@@ -102,8 +102,48 @@ def _uniq(seq: list[str]) -> list[str]:
 
 
 def _sanitize_city_label(city: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9一-鿿-]+", "", str(city or "").strip())
+    cleaned = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff-]+", "", str(city or "").strip())
     return cleaned[:16]
+
+
+def _format_speed_token(sp: float) -> str:
+    """Format measured bandwidth concisely while retaining precision on lower-speed links."""
+    if sp >= 10.0:
+        return f"{int(round(sp))}Mbps"
+    if sp > 0.05:
+        r1 = round(sp, 1)
+        if abs(r1 - round(r1)) < 1e-6:
+            return f"{int(round(r1))}Mbps"
+        return f"{r1:.1f}Mbps"
+    return ""
+
+
+def _format_latency_token(audit_entry: dict | None) -> str:
+    """Format measured latency in ms, omitting 0ms/unavailable values."""
+    if not audit_entry:
+        return ""
+    lat = int(round(float(audit_entry.get("latency_ms") or 0)))
+    return f"{lat}ms" if lat > 0 else ""
+
+
+def _resolve_node_kind(raw_name: str, meta: dict | None = None) -> str:
+    cgrp = str((meta or {}).get("custom_group") or "").strip().lower()
+    if cgrp == "ur_residential" or "UR-" in (raw_name or ""):
+        return "ur"
+    if cgrp == "self_hosted":
+        return "self_hosted"
+    if cgrp == "pakistan":
+        return "pakistan"
+    if cgrp == "custom_residential":
+        return "custom_res"
+    return "airport"
+
+
+def _resolve_node_country_code(raw_name: str, audit_entry: dict | None) -> str:
+    aud_region = str((audit_entry or {}).get("region") or "").strip().upper()
+    if aud_region in COUNTRY_BY_CODE:
+        return aud_region
+    return detect_country_code(raw_name, str((audit_entry or {}).get("google_country") or ""))
 
 
 def _decorate_node_name(
@@ -112,11 +152,22 @@ def _decorate_node_name(
     show_speed: bool,
     show_badge: bool = True,
     badge_style: str = "emoji",
-    name_style: str = "raw",
+    name_style: str = "compact",
+    *,
+    node_kind: str | None = None,
+    seq: int | None = None,
+    group_total: int = 1,
 ) -> str:
-    """Format node display name with live ECS audit badge, optional bandwidth, and raw/compact naming style."""
+    """Format node display name per ER-008:
+    - Leading purity badge (`✅` / `🔴送中` / `⚠️`, ASCII `[OK]` / `[RISK]` / `[WARN]`) with zero `CN` letters
+      so iOS Shadowrocket never hijacks the left circular country flag to 🇨🇳.
+    - Default `compact` style strips protocol (`[AnyTLS]`) and ISP/marketing noise (`BGP|CUCM`, `高速`, `专线`, `ᴬᴮ`),
+      normalizes country to flag + English ISO abbreviation (`🇯🇵 JP 01`, `🇫🇷 FR · Self`, `🇺🇸 US · UR-01`),
+      and keeps real measured bandwidth (`Mbps`) + latency (`ms`, omitting `0ms`).
+    - `name_style="raw"` preserves raw upstream names with the same flag-safe badges and optional `· XXMbps`.
+    """
     use_ascii = str(badge_style or "emoji").strip().lower() == "ascii"
-    use_compact = str(name_style or "raw").strip().lower() == "compact"
+    use_compact = str(name_style or "compact").strip().lower() != "raw"
     st = (audit_entry or {}).get("status", "")
 
     badge = ""
@@ -124,41 +175,43 @@ def _decorate_node_name(
         if st == "clean":
             badge = "[OK]" if use_ascii else "✅"
         elif st == "poisoned":
-            badge = "[CN]" if use_ascii else "🔴CN"
+            badge = "[RISK]" if use_ascii else "🔴送中"
         elif st == "abnormal":
             badge = "[WARN]" if use_ascii else "⚠️"
 
     sp_tok = ""
+    lat_tok = ""
     if show_speed and audit_entry:
         sp = float(audit_entry.get("speed_mbps") or audit_entry.get("download_mbps") or 0.0)
-        if sp >= 1.0:
-            sp_tok = f"{int(round(sp))}Mbps"
-        elif sp > 0.05:
-            sp_tok = f"{sp:.1f}Mbps"
+        sp_tok = _format_speed_token(sp)
+        lat_tok = _format_latency_token(audit_entry)
 
     if use_compact:
-        aud_region = str((audit_entry or {}).get("region") or "").strip().upper()
-        code = aud_region if aud_region in COUNTRY_BY_CODE else detect_country_code(
-            raw_name, str((audit_entry or {}).get("google_country") or "")
-        )
+        code = _resolve_node_country_code(raw_name, audit_entry)
         cdef = COUNTRY_BY_CODE.get(code)
         country_lbl = f"{cdef.flag} {cdef.code}" if cdef else "🌐 OTHER"
-        city = _sanitize_city_label((audit_entry or {}).get("city", ""))
-        parts = [country_lbl]
-        if "UR-" in raw_name:
-            parts.append(f"UR-{city}" if city else "UR-Res")
-        elif city:
-            parts.append(city)
+        kind = node_kind or _resolve_node_kind(raw_name)
+
+        if kind == "ur":
+            base_lbl = f"{country_lbl} · UR-{seq:02d}" if seq else f"{country_lbl} · UR-Res"
+        elif kind == "self_hosted":
+            base_lbl = f"{country_lbl} · Self {seq:02d}" if (seq and group_total > 1) else f"{country_lbl} · Self"
+        elif kind in ("pakistan", "custom_res"):
+            base_lbl = f"{country_lbl} · Res {seq:02d}" if (seq and group_total > 1) else f"{country_lbl} · Res"
+        else:
+            if seq:
+                base_lbl = f"{country_lbl} {seq:02d}"
+            else:
+                m_num = re.search(r"(?<!\d)(\d{1,2})(?!\d)", raw_name or "")
+                base_lbl = f"{country_lbl} {int(m_num.group(1)):02d}" if m_num else country_lbl
+
+        parts = [base_lbl]
         if sp_tok:
             parts.append(sp_tok)
+        if lat_tok:
+            parts.append(lat_tok)
         body = " · ".join(parts)
-        disp = f"{badge} {body}" if badge else body
-        purity = int((audit_entry or {}).get("purity_score") or 0)
-        if purity > 0:
-            cand = f"{disp} · P{purity}"
-            if len(cand) <= 42:
-                disp = cand
-        return disp
+        return f"{badge} {body}" if badge else body
 
     if not audit_entry or (not show_badge and not show_speed):
         return raw_name
@@ -178,16 +231,15 @@ def collect_profile_nodes(store: ConfigStore, profile: dict) -> tuple[list[dict]
     show_speed = bool(profile.get("show_speed_in_name", True))
     show_badge = bool(profile.get("show_status_badge", True))
     badge_style = str(profile.get("badge_style", "emoji") or "emoji").strip().lower()
-    name_style = str(profile.get("node_name_style", "raw") or "raw").strip().lower()
+    name_style = str(profile.get("node_name_style") or "compact").strip().lower()
 
     include_upstreams = set(profile.get("include_upstreams") or [])
     include_custom_groups = set(profile.get("include_custom_groups") or ["ur_residential", "custom_residential"])
     if profile.get("include_pakistan"):
         include_custom_groups.add("pakistan")
 
-    nodes: list[dict] = []
+    candidates: list[dict] = []
     seen_raw: set[str] = set()
-    seen_display: set[str] = set()
     total_upload = 0
     total_download = 0
     total_quota = 0
@@ -206,23 +258,20 @@ def collect_profile_nodes(store: ConfigStore, profile: dict) -> tuple[list[dict]
         seen_raw.add(raw_name)
 
         a_entry = audit_nodes.get(raw_name)
-        disp = _decorate_node_name(raw_name, a_entry, show_speed, show_badge, badge_style, name_style=name_style)
-        final_name = disp
-        d_idx = 2
-        while final_name in seen_display:
-            final_name = f"{disp} #{d_idx}"
-            d_idx += 1
-        seen_display.add(final_name)
-
-        cp["name"] = final_name
         full_meta = dict(meta)
         full_meta["raw_name"] = raw_name
         full_meta["proxy_type"] = str(cp.get("type") or "").strip().lower()
         full_meta["flow"] = str(cp.get("flow") or "").strip().lower()
         if a_entry:
             full_meta["audit"] = a_entry
-        cp["_meta"] = full_meta
-        nodes.append(cp)
+        candidates.append({
+            "cp": cp,
+            "raw_name": raw_name,
+            "meta": full_meta,
+            "audit": a_entry,
+            "country": _resolve_node_country_code(raw_name, a_entry),
+            "kind": _resolve_node_kind(raw_name, full_meta),
+        })
 
     # 1. Custom residential / 家宽 proxies first so they appear prominently
     for item in cfg.get("custom_proxies", []):
@@ -273,6 +322,56 @@ def collect_profile_nodes(store: ConfigStore, profile: dict) -> tuple[list[dict]
                     "use_relay": False,
                 },
             )
+
+    # Pass 2: Assign deterministic quality-ranked per-(country, kind) sequence numbers (01 = best node per country)
+    st_rank = {"clean": 0, "unknown": 1, "poisoned": 2, "abnormal": 3}
+    pinned_primary = set((audit_data.get("pinned_primary") or {}).values())
+    buckets: dict[tuple[str, str], list[int]] = {}
+    for i, cand in enumerate(candidates):
+        buckets.setdefault((cand["country"], cand["kind"]), []).append(i)
+
+    seq_by_idx: dict[int, tuple[int, int]] = {}
+    for _bkey, idxs in buckets.items():
+        def _bucket_sort_key(i: int):
+            c = candidates[i]
+            a = c["audit"] or {}
+            st = a.get("status", "unknown")
+            is_pin = 0 if (c["raw_name"] in pinned_primary and st == "clean") else 1
+            comp = float(a.get("composite_score") or 0.0)
+            lat = int(a.get("latency_ms") or 9999)
+            return (is_pin, st_rank.get(st, 1), -comp, lat, c["raw_name"])
+
+        ordered = sorted(idxs, key=_bucket_sort_key)
+        total_in_bucket = len(ordered)
+        for pos, idx_val in enumerate(ordered, start=1):
+            seq_by_idx[idx_val] = (pos, total_in_bucket)
+
+    nodes: list[dict] = []
+    seen_display: set[str] = set()
+    for i, cand in enumerate(candidates):
+        seq, group_total = seq_by_idx[i]
+        disp = _decorate_node_name(
+            cand["raw_name"],
+            cand["audit"],
+            show_speed,
+            show_badge,
+            badge_style,
+            name_style=name_style,
+            node_kind=cand["kind"],
+            seq=seq,
+            group_total=group_total,
+        )
+        final_name = disp
+        d_idx = 2
+        while final_name in seen_display:
+            final_name = f"{disp} #{d_idx}"
+            d_idx += 1
+        seen_display.add(final_name)
+
+        cp = cand["cp"]
+        cp["name"] = final_name
+        cp["_meta"] = cand["meta"]
+        nodes.append(cp)
 
     userinfo = {}
     if total_quota > 0:
@@ -1127,6 +1226,18 @@ def compile_shadowrocket_conf(
         "follow_main": "PROXY",
     }
     sr_ai_first = sr_ai_first_map.get(ai_def, SR_US_STICKY)
+    # Discover any non-core countries present in this profile's synced nodes so Shadowrocket auto-exposes them
+    sr_nodes, _ = collect_profile_nodes(store, profile)
+    sr_audit = store.read_node_audit()
+    sr_cls = classify_nodes(sr_nodes, sr_audit)
+    sr_dyn_defs = [
+        (COUNTRY_BY_CODE[code].group_name, COUNTRY_BY_CODE[code].sr_regex, COUNTRY_BY_CODE[code].probe_url)
+        for code, _gname, _url, _members in sr_cls.get("dynamic_countries", [])
+        if code in COUNTRY_BY_CODE
+    ]
+    sr_dyn_names = [gname for gname, _rx, _url in sr_dyn_defs]
+    sr_relay_explicit = [m for m in sr_cls.get("relay_pool", []) if "," not in m and "=" not in m]
+
     sr_ai_members = _uniq([
         sr_ai_first,
         SR_US_STICKY,
@@ -1143,19 +1254,9 @@ def compile_shadowrocket_conf(
         SR_SG,
         SR_UK,
         SR_KR,
+        *sr_dyn_names,
         SR_ALL,
     ])
-    # Discover any non-core countries present in this profile's synced nodes so Shadowrocket auto-exposes them
-    sr_nodes, _ = collect_profile_nodes(store, profile)
-    sr_audit = store.read_node_audit()
-    sr_cls = classify_nodes(sr_nodes, sr_audit)
-    sr_dyn_defs = [
-        (COUNTRY_BY_CODE[code].group_name, COUNTRY_BY_CODE[code].sr_regex, COUNTRY_BY_CODE[code].probe_url)
-        for code, _gname, _url, _members in sr_cls.get("dynamic_countries", [])
-        if code in COUNTRY_BY_CODE
-    ]
-    sr_dyn_names = [gname for gname, _rx, _url in sr_dyn_defs]
-    sr_relay_explicit = [m for m in sr_cls.get("relay_pool", []) if "," not in m and "=" not in m]
 
     # Plan B: Home-selected node (PROXY) is the default for general overseas traffic so tapping any node on Home works immediately,
     # while 🤖 AI-GOOGLE stays independently pinned to a single clean node (🇺🇸 美国 · 粘性固定 -> [AnyTLS]🇺🇸 US 01ᴬ).
@@ -1222,11 +1323,12 @@ def compile_shadowrocket_conf(
         re_us_infi = r"\[AnyTLS\].*US"
         re_alive_guard = r"^(?!.*(剩余|到期|INFI|無法|官網))"
 
-    sr_is_compact = str(profile.get("node_name_style", "raw") or "raw").strip().lower() == "compact"
-    # SR-PR3-01 / v2.3.0: Explicit upstream members for unified SR_RELAY_AUTO (and compact SR_US_INFI/SR_REG)
-    # guarantees zero UR-/self_hosted self-loops and zero empty groups in both raw and compact modes!
-    sr_us_infi_explicit = [m for m in sr_cls.get("us_infi", []) if "," not in m and "=" not in m]
-    sr_reg_explicit = [m for m in sr_cls.get("reg_auto", []) if "," not in m and "=" not in m]
+    sr_is_compact = str(profile.get("node_name_style") or "compact").strip().lower() != "raw"
+    # SR-PR3-01 / v2.3.0 / ER-008: Explicit upstream members for unified SR_RELAY_AUTO (and compact SR_US_INFI/SR_REG,
+    # plus compact no-badge sticky/dedicated fallback pools) guarantees zero UR-/self_hosted self-loops and zero empty groups!
+    sr_clean_list = lambda key: [m for m in sr_cls.get(key, []) if "," not in m and "=" not in m]
+    sr_us_infi_explicit = sr_clean_list("us_infi")
+    sr_reg_explicit = sr_clean_list("reg_auto")
 
     if sr_is_compact and sr_us_infi_explicit:
         sr_us_infi_line = f"{SR_US_INFI} = url-test, {', '.join(sr_us_infi_explicit)}, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80"
@@ -1237,6 +1339,22 @@ def compile_shadowrocket_conf(
         sr_reg_line = f"{SR_REG} = url-test, {', '.join(sr_reg_explicit)}, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80"
     else:
         sr_reg_line = f"{SR_REG} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*((香港|日本|新加坡)高速|\\[AnyTLS\\].*(HK|JP|SG))"
+
+    def _sr_sticky_or_ded_line(gname: str, gtype: str, cls_key: str, regex_pat: str) -> str:
+        extra = "url=https://www.gstatic.com/generate_204, interval=600, timeout=8" if gtype == "fallback" else "url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80"
+        if sr_is_compact and not use_dynamic_tags:
+            members = sr_clean_list(cls_key)
+            if members:
+                return f"{gname} = {gtype}, {', '.join(members)}, {extra}"
+            fallback_rx = {
+                "us_sticky": r"^(?!.*UR-).*(US|美国)",
+                "jp_sticky": r"^(?!.*UR-).*(JP|日本)",
+                "sg_sticky": r"^(?!.*UR-).*(SG|新加坡)",
+                "sg_ded": r"^(?!.*UR-).*(SG|新加坡)",
+                "jp_ded": r"^(?!.*UR-).*(JP|日本)",
+            }.get(cls_key, regex_pat)
+            return f"{gname} = {gtype}, {extra}, policy-regex-filter={fallback_rx}"
+        return f"{gname} = {gtype}, {extra}, policy-regex-filter={regex_pat}"
 
     lines = [
         f"# SmartRoute Hub · Shadowrocket 智能分流配置 ({profile.get('name', profile.get('id'))})",
@@ -1269,11 +1387,11 @@ def compile_shadowrocket_conf(
             if sr_relay_explicit
             else []
         ),
-        f"{SR_US_STICKY} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={re_us_clean}",
-        f"{SR_JP_STICKY} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={re_jp_clean}",
-        f"{SR_SG_STICKY} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={re_sg_clean}",
-        f"{SR_SG_DED} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_sg_clean}",
-        f"{SR_JP_DED} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_jp_clean}",
+        _sr_sticky_or_ded_line(SR_US_STICKY, "fallback", "us_sticky", re_us_clean),
+        _sr_sticky_or_ded_line(SR_JP_STICKY, "fallback", "jp_sticky", re_jp_clean),
+        _sr_sticky_or_ded_line(SR_SG_STICKY, "fallback", "sg_sticky", re_sg_clean),
+        _sr_sticky_or_ded_line(SR_SG_DED, "url-test", "sg_ded", re_sg_clean),
+        _sr_sticky_or_ded_line(SR_JP_DED, "url-test", "jp_ded", re_jp_clean),
         sr_us_infi_line,
         sr_reg_line,
         f"{SR_HK} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*(香港|HK)",
