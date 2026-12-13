@@ -331,7 +331,7 @@ def render_web_ui(base_path: str) -> str:
       <div class="brand">
         <div class="brand-mark">SR</div>
         <div>
-          <h1>SmartRoute Hub <span class="pill ok">v2.3.3 清爽英文缩写命名与零旗标劫持引擎</span></h1>
+          <h1>SmartRoute Hub <span class="pill ok">v2.3.4 高速下载 CDN 分流与清爽命名引擎</span></h1>
           <div class="brand-sub" id="baseInfo">加载中...</div>
         </div>
       </div>

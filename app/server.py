@@ -232,7 +232,7 @@ def make_handler(app: SmartRouteServer):
                 raw_name = parts[3].lower()
                 is_yaml = raw_name.endswith(".yaml") or raw_name.endswith(".yml")
                 cat = raw_name.replace(".list", "").replace(".yaml", "").replace(".yml", "")
-                if cat not in ("personal-direct", "direct-bypass", "direct", "ai-google", "proxy", "reject", "cn-domain", "cn-ip"):
+                if cat not in ("personal-direct", "direct-bypass", "download-cdn", "direct", "ai-google", "proxy", "reject", "cn-domain", "cn-ip"):
                     self._send_json(404, {"error": "unknown ruleset"})
                     return
                 if is_yaml:
