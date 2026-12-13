@@ -2,6 +2,21 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.3.0] - 2026-12-13
+
+### Added
+- **Unified High-Availability Chained Relay Pool (`app/compilers.py`, `app/node_auditor.py`)**: Consolidated all `use_relay: true` custom proxies (UR residential + `self_hosted` VPS nodes) onto ONE unified relay group (`🔗 家宽前置中转`, default `🔗 链式前置 · 自动` strict `fallback`) backed by the full healthy AnyTLS fleet (`HK → TW → SG → JP → US → other`, 20+ nodes), followed by non-XTLS-Vision upstream backups and `DIRECT` as a final anti-blackout safety net.
+- **Anti-Fraud Direct Bypass & Configurable Direct Domains (`app/rules.py`, `app/compilers.py`, `app/server.py`)**: Added China-direct-reachable anti-proxy portals (`dmit.io`, `bwh81/88/89.net`, `kiwivm.64clouds.com`, `racknerd.com`, `greencloudvps.com`, plus domestic Steam CDNs; GFW-blocked roots excluded) and optional `site/profile.direct_bypass_domains`, exposed on `/sub/<token>/rules/direct-bypass.list` (and `.yaml`) strictly between Google/AI and Global Proxy rules.
+- **Formatted Compact Node Naming (`app/compilers.py`, `app/node_auditor.py`, `app/server.py`)**: Captured `city` from `ip-api.com/batch` and added opt-in `node_name_style: compact` / `?name_style=compact` (`✅ 🇫🇷 FR · Gravelines · 82Mbps · P76`, length-guarded `<= 42` chars, preserving `UR-` markers and explicit Shadowrocket group parity).
+- **Self-Hosted Custom Proxy Group (`app/compilers.py`, `app/node_auditor.py`)**: Added `group: self_hosted` support (auto-grouped into its real country without polluting `🏠 家宽专线 (UR)`, isolated from `friends`, honest datacenter purity scoring).
+- **Unified Google Routing Policy & Staged CN Ruleset Endpoints (`app/rules.py`, `app/ruleset_sync.py`, `app/compilers.py`, `app/server.py`)**: Unified Google ads/telemetry/FCM domains under the Google/AI group, added explicit `google_quic_policy` (`reject` / `proxy` / `allow`), raised MetaCubeX CN ruleset limit to `200_000` with `O(N * prefix_bits)` CIDR supernet deduplication, added `MAX_INLINE_CN_RULES = 500` mobile OOM guard with fast cold-cache short-circuit (~28ms on 115k entries), and exposed `/sub/<token>/rules/cn-domain.list` & `/cn-ip.list`.
+
+### Changed
+- **Serial Steady-State ECS Speed Benchmark (`app/node_auditor.py`, `app/config_store.py`)**: Changed default `site.speed_test_concurrency` from `3` to `1` (strictly serial, configurable `1..4`) so a 100 Mbps ECS pipe is never contended, upgraded the large tier to 10 MB steady-state measurement (excluding initial 0.45s slow-start ramp), and fast-skipped completely dead nodes.
+
+### Fixed
+- **Surfboard 2.37+ QUIC Policy Compatibility (`app/compilers.py`)**: Switched Surfboard Google QUIC reject rules from Shadowrocket-only `REJECT-NO-DROP` to Surfboard built-in `REJECT` (verified on real Surfboard `2.37.0`).
+
 ## [2.2.1] - 2026-12-10
 
 ### Fixed
