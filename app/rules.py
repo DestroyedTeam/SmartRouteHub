@@ -46,6 +46,42 @@ ANTI_FRAUD_DIRECT_RULES = [
     ("DOMAIN-SUFFIX", "xz.pphimalayanrt.com"),
 ]
 
+# Pure static binary / package / auto-updater download CDNs routed to the dedicated
+# high-bandwidth, clean, non-HK download group (⚡ 高速下载 CDN) BEFORE AI_GOOGLE_RULES
+# and GLOBAL_PROXY_RULES so large 100MB-500MB installers never stall on low-bandwidth
+# sticky US AI nodes.
+# SECURITY INVARIANT: Strictly exact `DOMAIN` matches ONLY! Login, OAuth, account,
+# and API inference hosts (claude.ai, api.anthropic.com, chatgpt.com, auth.openai.com,
+# api.openai.com, accounts.google.com, antigravity.google, generativelanguage.googleapis.com,
+# cdn.oaistatic.com, cursor.com, github.com, pypi.org) MUST remain untouched in their
+# respective AI/Main groups.
+HIGH_SPEED_DOWNLOAD_RULES = [
+    # Anthropic / Claude Code static release binaries (320MB+)
+    ("DOMAIN", "downloads.claude.ai"),
+    # OpenAI / Codex CLI / ChatGPT Desktop Sparkle update packages
+    ("DOMAIN", "releases.openai.com"),
+    ("DOMAIN", "persistent.oaistatic.com"),
+    # Antigravity CLI & Desktop / Google public static binary CDNs
+    ("DOMAIN", "storage.googleapis.com"),
+    ("DOMAIN", "antigravity-cli-auto-updater-974169037036.us-central1.run.app"),
+    ("DOMAIN", "antigravity-hub-auto-updater-974169037036.us-central1.run.app"),
+    ("DOMAIN", "dl.google.com"),
+    ("DOMAIN", "edgedl.me.gvt1.com"),
+    ("DOMAIN", "redirector.gvt1.com"),
+    # Cursor IDE static installer / update CDNs
+    ("DOMAIN", "downloads.cursor.com"),
+    ("DOMAIN", "cursor.blob.core.windows.net"),
+    # GitHub Releases / Homebrew / Containers / Developer package CDNs
+    ("DOMAIN", "release-assets.githubusercontent.com"),
+    ("DOMAIN", "objects.githubusercontent.com"),
+    ("DOMAIN", "pkg-containers.githubusercontent.com"),
+    ("DOMAIN", "codeload.github.com"),
+    ("DOMAIN", "ghcr.io"),
+    ("DOMAIN", "cdn.playwright.dev"),
+    ("DOMAIN", "registry.npmjs.org"),
+    ("DOMAIN", "files.pythonhosted.org"),
+]
+
 # Google/AI QUIC is deliberately conservative by default.  `reject` forces a
 # TCP retry for the known Google/AI surface; `proxy` sends UDP/443 directly to
 # the Google/AI group; `allow` leaves the normal domain/IP rules in charge.

@@ -2182,7 +2182,8 @@ def test_er008_node_naming_format_and_flag_hijack_guard():
         assert len(uri_b64) > 40
 
         # 6. Live HTTP toggle-name-style API + Web UI v2.3.3 badge
-        assert "v2.3.3" in render_web_ui("") and "toggleNameStyle" in render_web_ui("")
+        ver_str = (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+        assert f"v{ver_str}" in render_web_ui("") and "toggleNameStyle" in render_web_ui("")
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
         port = httpd.server_address[1]
         th = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -2200,6 +2201,251 @@ def test_er008_node_naming_format_and_flag_hijack_guard():
             httpd.server_close()
 
 
+
+
+def test_v234_high_speed_download_cdn_isolation_and_5client_parity():
+    """v2.3.4: Dedicated high-speed static download CDN offloading (⚡ 高速下载 CDN / ⚡ 下载高速 · 自动),
+    strict static-download vs login/OAuth/API isolation, clean non-HK >=15Mbps pool selection,
+    QUIC policy ordering (reject/proxy/allow), 5-client parity, and profile isolation."""
+    from http.server import ThreadingHTTPServer
+    import threading
+    import requests
+    from app.compilers import G_DOWNLOAD, G_DOWNLOAD_AUTO
+    from app.rules import HIGH_SPEED_DOWNLOAD_RULES
+    from app.server import SmartRouteServer, make_handler
+
+    # Every built-in download rule MUST be an exact DOMAIN match (never DOMAIN-SUFFIX or DOMAIN-KEYWORD)
+    for rtype, val in HIGH_SPEED_DOWNLOAD_RULES:
+        assert rtype == "DOMAIN", f"Expected exact DOMAIN rule for safety, got {(rtype, val)}"
+        assert "." in val
+
+    with tempfile.TemporaryDirectory() as td:
+        app = SmartRouteServer(data_dir=td, public_prefix="")
+        store = app.store
+        cfg = store.get_config()
+        cfg["site"]["admin_token"] = "adm-v234"
+        cfg["site"]["public_base_url"] = "https://hub.example.internal/sr"
+        cfg["upstreams"] = [{"id": "up_dl", "name": "UpDL", "url": "https://example.invalid/dl", "enabled": True}]
+        cfg["custom_proxies"] = [
+            {
+                "id": "sh-fr",
+                "name": "🇫🇷 MyCloud-Emerald-FR",
+                "enabled": True,
+                "group": "self_hosted",
+                "use_relay": True,
+                "proxy": {"name": "🇫🇷 MyCloud-Emerald-FR", "type": "trojan", "server": "198.51.100.90", "port": 443, "password": "pw", "sni": "fr.example"},
+            },
+            {
+                "id": "ur-kr",
+                "name": "🇰🇷 UR-KR-SKB-Seoul",
+                "enabled": True,
+                "group": "ur_residential",
+                "use_relay": True,
+                "proxy": {"name": "🇰🇷 UR-KR-SKB-Seoul", "type": "http", "server": "kr.res.example", "port": 7161, "tls": True, "sni": "kr.res.example"},
+            },
+        ]
+        cfg["profiles"] = [
+            {
+                "id": "personal",
+                "name": "Personal",
+                "token": "tok-dl-p",
+                "include_upstreams": ["up_dl"],
+                "include_custom_groups": ["ur_residential", "self_hosted"],
+                "include_personal_rules": True,
+                "download_cdn_domains": ["my-private-mirror.example"],
+            },
+            {
+                "id": "friends",
+                "name": "Friends",
+                "token": "tok-dl-f",
+                "include_upstreams": ["up_dl"],
+                "include_custom_groups": ["ur_residential"],
+                "include_personal_rules": False,
+            },
+        ]
+        store.save_config(cfg)
+
+        proxies = [
+            # High-bandwidth clean non-HK nodes (MUST be selected by ⚡ 下载高速 · 自动)
+            {"name": "[AnyTLS]🇨🇳 TW 01ᴬ", "type": "anytls", "server": "tw1.example", "port": 443, "password": "p", "sni": "tw1.example"},
+            {"name": "[AnyTLS]🇸🇬 SG 01ᴮ", "type": "anytls", "server": "sg1.example", "port": 443, "password": "p", "sni": "sg1.example"},
+            {"name": "🇯🇵日本高速04|BGP|CUCM", "type": "trojan", "server": "jp1.example", "port": 443, "password": "p", "sni": "jp1.example"},
+            # Low-bandwidth clean nodes (<15Mbps: MUST be excluded from fast pool when >=2 fast clean nodes exist)
+            {"name": "[AnyTLS]🇺🇸 US 01ᴬ", "type": "anytls", "server": "us1.example", "port": 443, "password": "p", "sni": "us1.example"},
+            {"name": "🇯🇵日本高速05|BGP|CUCM", "type": "trojan", "server": "jp2.example", "port": 443, "password": "p", "sni": "jp2.example"},
+            # Fast HK node (MUST be excluded to prevent Anthropic/OpenAI/Google HK geo-block)
+            {"name": "[AnyTLS]🇭🇰 HK 01ᴮ", "type": "anytls", "server": "hk1.example", "port": 443, "password": "p", "sni": "hk1.example"},
+            # Fast poisoned JP node (MUST be excluded when clean fast nodes exist)
+            {"name": "[AnyTLS]🇯🇵 JP 01ᴬ", "type": "anytls", "server": "jp3.example", "port": 443, "password": "p", "sni": "jp3.example"},
+            # Dead abnormal node (MUST be excluded)
+            {"name": "🇨🇳台湾高速02|BGP|流媒体", "type": "trojan", "server": "tw2.example", "port": 443, "password": "p", "sni": "tw2.example"},
+        ]
+        store.write_upstream_cache("up_dl", {"proxies": proxies, "userinfo": {}, "updated_at": int(time.time())})
+
+        store.write_node_audit({
+            "version_id": "v-234-1",
+            "updated_at": int(time.time()),
+            "pinned_primary": {"us_sticky": "[AnyTLS]🇺🇸 US 01ᴬ", "jp_sticky": "🇯🇵日本高速04|BGP|CUCM", "sg_sticky": "[AnyTLS]🇸🇬 SG 01ᴮ"},
+            "nodes": {
+                "🇫🇷 MyCloud-Emerald-FR": _compute_scores({"name": "🇫🇷 MyCloud-Emerald-FR", "status": "clean", "region": "FR", "is_custom": True, "custom_group": "self_hosted", "latency_ms": 1200, "speed_mbps": 45.0}),
+                "🇰🇷 UR-KR-SKB-Seoul": _compute_scores({"name": "🇰🇷 UR-KR-SKB-Seoul", "status": "clean", "region": "KR", "is_custom": True, "custom_group": "ur_residential", "latency_ms": 2500, "speed_mbps": 25.0}),
+                "[AnyTLS]🇨🇳 TW 01ᴬ": _compute_scores({"name": "[AnyTLS]🇨🇳 TW 01ᴬ", "status": "clean", "region": "TW", "latency_ms": 265, "speed_mbps": 52.0, "speed_large_mbps": 155.0}),
+                "[AnyTLS]🇸🇬 SG 01ᴮ": _compute_scores({"name": "[AnyTLS]🇸🇬 SG 01ᴮ", "status": "clean", "region": "SG", "latency_ms": 331, "speed_mbps": 42.0, "speed_large_mbps": 128.0}),
+                "🇯🇵日本高速04|BGP|CUCM": _compute_scores({"name": "🇯🇵日本高速04|BGP|CUCM", "status": "clean", "region": "JP", "latency_ms": 443, "speed_mbps": 31.0, "speed_large_mbps": 94.0}),
+                "[AnyTLS]🇺🇸 US 01ᴬ": _compute_scores({"name": "[AnyTLS]🇺🇸 US 01ᴬ", "status": "clean", "region": "US", "latency_ms": 631, "speed_mbps": 14.0}),
+                "🇯🇵日本高速05|BGP|CUCM": _compute_scores({"name": "🇯🇵日本高速05|BGP|CUCM", "status": "clean", "region": "JP", "latency_ms": 448, "speed_mbps": 4.5}),
+                "[AnyTLS]🇭🇰 HK 01ᴮ": _compute_scores({"name": "[AnyTLS]🇭🇰 HK 01ᴮ", "status": "clean", "region": "HK", "latency_ms": 120, "speed_mbps": 60.0}),
+                "[AnyTLS]🇯🇵 JP 01ᴬ": _compute_scores({"name": "[AnyTLS]🇯🇵 JP 01ᴬ", "status": "poisoned", "region": "JP", "latency_ms": 200, "speed_mbps": 48.0}),
+                "🇨🇳台湾高速02|BGP|流媒体": _compute_scores({"name": "🇨🇳台湾高速02|BGP|流媒体", "status": "abnormal", "region": "TW", "latency_ms": 0, "speed_mbps": 0.0}),
+            },
+        })
+
+        pers = cfg["profiles"][0]
+        frnd = cfg["profiles"][1]
+
+        # 1. Clash/Karing: group membership & throughput ranking & strict domain isolation
+        c_txt, _ = compile_clash_meta(store, pers)
+        c_doc = yaml.safe_load(c_txt)
+        c_grps = {g["name"]: g for g in c_doc["proxy-groups"]}
+        c_valid = {p["name"] for p in c_doc["proxies"]} | set(c_grps) | {"DIRECT", "REJECT"}
+        for g in c_doc["proxy-groups"]:
+            assert g["proxies"], f"Empty Clash group {g['name']}"
+            for m in g["proxies"]:
+                assert m in c_valid, f"Dangling member {m} in {g['name']}"
+
+        assert G_DOWNLOAD in c_grps and c_grps[G_DOWNLOAD]["proxies"][0] == G_DOWNLOAD_AUTO
+        dl_members = c_grps[G_DOWNLOAD_AUTO]["proxies"]
+        assert dl_members == [
+            "✅ 🇹🇼 TW 01 · 52Mbps · 265ms",
+            "✅ 🇸🇬 SG 01 · 42Mbps · 331ms",
+            "✅ 🇯🇵 JP 01 · 31Mbps · 443ms",
+        ], f"Unexpected download_fast pool: {dl_members}"
+
+        rules = c_doc["rules"]
+        # Pure static download CDNs MUST hit ⚡ 高速下载 CDN
+        must_hit_download = [
+            "downloads.claude.ai",
+            "releases.openai.com",
+            "persistent.oaistatic.com",
+            "storage.googleapis.com",
+            "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+            "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+            "dl.google.com",
+            "edgedl.me.gvt1.com",
+            "redirector.gvt1.com",
+            "downloads.cursor.com",
+            "cursor.blob.core.windows.net",
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "pkg-containers.githubusercontent.com",
+            "codeload.github.com",
+            "ghcr.io",
+            "cdn.playwright.dev",
+            "registry.npmjs.org",
+            "files.pythonhosted.org",
+            "my-private-mirror.example",
+        ]
+        for dom in must_hit_download:
+            got = match_clash_domain(rules, dom)
+            assert got == G_DOWNLOAD, f"{dom} routed to {got!r} instead of {G_DOWNLOAD!r}"
+
+        # Login / OAuth / Account / API inference domains MUST stay in 🤖 Google & AI (干净防送中)
+        must_stay_ai = [
+            "claude.ai",
+            "sub.downloads.claude.ai",
+            "api.anthropic.com",
+            "console.anthropic.com",
+            "chatgpt.com",
+            "auth.openai.com",
+            "api.openai.com",
+            "cdn.oaistatic.com",
+            "accounts.google.com",
+            "myaccount.google.com",
+            "www.google.com",
+            "antigravity.google",
+            "generativelanguage.googleapis.com",
+            "play.googleapis.com",
+            "fcm.googleapis.com",
+            "cursor.com",
+            "api2.cursor.sh",
+            "gvt1.com",
+        ]
+        for dom in must_stay_ai:
+            got = match_clash_domain(rules, dom)
+            assert got == G_AI, f"SECURITY VIOLATION: {dom} leaked out of G_AI to {got!r}"
+
+        # Dev portals (non-CDN) stay in G_MAIN
+        for dom in ("github.com", "pypi.org"):
+            assert match_clash_domain(rules, dom) == G_MAIN
+
+        # 2. QUIC policy ordering check: reject vs proxy vs allow
+        idx_quic_rej = next(i for i, r in enumerate(rules) if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443),") and r.endswith(",REJECT"))
+        idx_dl_claude = rules.index(f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}")
+        idx_ai_claude = rules.index(f"DOMAIN-SUFFIX,claude.ai,{G_AI}")
+        assert idx_quic_rej < idx_dl_claude < idx_ai_claude
+
+        c_proxy_rules = yaml.safe_load(compile_clash_meta(store, {**pers, "google_quic_policy": "proxy"})[0])["rules"]
+        idx_dl_p = c_proxy_rules.index(f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}")
+        idx_quic_p = next(i for i, r in enumerate(c_proxy_rules) if r.startswith("AND,((NETWORK,UDP),(DST-PORT,443),") and r.endswith(f",{G_AI}"))
+        assert idx_dl_p < idx_quic_p
+
+        c_allow_rules = yaml.safe_load(compile_clash_meta(store, {**pers, "google_quic_policy": "allow"})[0])["rules"]
+        assert not any("(NETWORK,UDP),(DST-PORT,443)" in r for r in c_allow_rules)
+        assert c_allow_rules.index(f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}") < c_allow_rules.index(f"DOMAIN-SUFFIX,claude.ai,{G_AI}")
+
+        # 3. Shadowrocket inline & remote rulesets + Surfboard + Sing-box parity
+        sr_inline = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr", use_remote_rulesets=False)
+        assert f"{G_DOWNLOAD} = select, {G_DOWNLOAD_AUTO}," in sr_inline
+        sr_dl_auto = next(l for l in sr_inline.splitlines() if l.startswith(f"{G_DOWNLOAD_AUTO} = url-test,"))
+        assert "TW 01" in sr_dl_auto and "SG 01" in sr_dl_auto and "HK 01" not in sr_dl_auto and "UR-" not in sr_dl_auto and "FR · Self" not in sr_dl_auto
+        assert sr_inline.index(f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}") < sr_inline.index("DOMAIN-SUFFIX,claude.ai,🤖 AI-GOOGLE")
+
+        sr_remote = compile_shadowrocket_conf(store, pers, base_url="https://hub.example.internal/sr", use_remote_rulesets=True)
+        sr_rem_lines = sr_remote.splitlines()
+        idx_sr_dl_rs = next(i for i, l in enumerate(sr_rem_lines) if f"/rules/download-cdn.list,{G_DOWNLOAD}" in l)
+        idx_sr_ai_rs = next(i for i, l in enumerate(sr_rem_lines) if "/rules/ai-google.list,🤖 AI-GOOGLE" in l)
+        assert idx_sr_dl_rs < idx_sr_ai_rs
+
+        # Surfboard skips AnyTLS (TW 01 / SG 01), so download_fast still cleanly keeps Trojan JP 01 (non-empty, http:// probe!)
+        sf_txt, _ = compile_surfboard_conf(store, pers, base_url="https://hub.example.internal/sr")
+        assert f"{G_DOWNLOAD} = select, {G_DOWNLOAD_AUTO}," in sf_txt
+        sf_dl_auto = next(l for l in sf_txt.splitlines() if l.startswith(f"{G_DOWNLOAD_AUTO} = url-test,"))
+        assert "🇯🇵 JP 01" in sf_dl_auto and "url=http://www.gstatic.com/generate_204" in sf_dl_auto and "url=https://" not in sf_txt
+        assert sf_txt.index(f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}") < sf_txt.index(f"DOMAIN-SUFFIX,claude.ai,{G_AI}")
+
+        # Sing-box v12 & v14
+        for v14 in (False, True):
+            sb_doc = json.loads(compile_singbox_json(store, pers, base_url="https://hub.example.internal/sr", sb_v14=v14)[0])
+            sb_obs = {o["tag"]: o for o in sb_doc["outbounds"]}
+            assert G_DOWNLOAD in sb_obs and sb_obs[G_DOWNLOAD]["default"] == G_DOWNLOAD_AUTO
+            assert sb_obs[G_DOWNLOAD_AUTO]["outbounds"] == dl_members
+            r_rules = sb_doc["route"]["rules"]
+            idx_sb_dl = next(i for i, r in enumerate(r_rules) if r.get("outbound") == G_DOWNLOAD and "downloads.claude.ai" in r.get("domain", []))
+            idx_sb_ai = next(i for i, r in enumerate(r_rules) if r.get("outbound") == G_AI and "claude.ai" in r.get("domain_suffix", []))
+            assert idx_sb_dl < idx_sb_ai
+
+        # 4. Friends isolation + live HTTP /rules/download-cdn.{list,yaml} endpoints
+        f_txt, _ = compile_clash_meta(store, frnd)
+        assert f"DOMAIN,downloads.claude.ai,{G_DOWNLOAD}" in f_txt
+        assert "my-private-mirror.example" not in f_txt
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            r_p_list = requests.get(f"{base}/sub/tok-dl-p/rules/download-cdn.list", timeout=5)
+            assert r_p_list.status_code == 200 and "DOMAIN,downloads.claude.ai" in r_p_list.text and "DOMAIN,my-private-mirror.example" in r_p_list.text
+            r_p_yaml = requests.get(f"{base}/sub/tok-dl-p/rules/download-cdn.yaml", timeout=5)
+            assert r_p_yaml.status_code == 200 and "DOMAIN,storage.googleapis.com" in yaml.safe_load(r_p_yaml.text)["payload"]
+            r_f_list = requests.get(f"{base}/sub/tok-dl-f/rules/download-cdn.list", timeout=5)
+            assert r_f_list.status_code == 200 and "DOMAIN,downloads.claude.ai" in r_f_list.text and "my-private-mirror.example" not in r_f_list.text
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     run_tests()
     test_dynamic_country_auto_grouping_and_removal()
@@ -2210,4 +2456,5 @@ if __name__ == "__main__":
     test_google_policy_ruleset_matrix_and_isolation()
     test_pr3_bypass_oom_guard_compact_naming_anytls_relay_and_serial_audit()
     test_er008_node_naming_format_and_flag_hijack_guard()
-    print("ALL V2.3.3 EXTENDED TESTS PASSED!")
+    test_v234_high_speed_download_cdn_isolation_and_5client_parity()
+    print("ALL V2.3.4 EXTENDED TESTS PASSED!")

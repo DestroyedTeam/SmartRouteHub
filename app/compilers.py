@@ -22,6 +22,7 @@ from .rules import (
     GOOGLE_QUIC_DOMAIN_KEYWORDS,
     GOOGLE_QUIC_DOMAIN_SUFFIXES,
     GLOBAL_PROXY_RULES,
+    HIGH_SPEED_DOWNLOAD_RULES,
     LAN_AND_CN_DIRECT_RULES,
     sanitize_domain,
 )
@@ -53,6 +54,8 @@ REGION_RES = {
 
 G_MAIN = "🚀 节点选择"
 G_AI = "🤖 Google & AI (干净防送中)"
+G_DOWNLOAD = "⚡ 高速下载 CDN"
+G_DOWNLOAD_AUTO = "⚡ 下载高速 · 自动"
 G_UR = "🏠 家宽专线 (UR)"
 G_RELAY = "🔗 家宽前置中转"
 G_RELAY_AUTO = "🔗 链式前置 · 自动"
@@ -559,6 +562,42 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
     if not reg_auto:
         reg_auto = rank_nodes(drop_abnormal(airport_nodes[:]))
 
+    # High-bandwidth, geo-safe download pool (clean, non-HK, non-UR/self_hosted, non-abnormal):
+    # Filters out slow nodes (<15Mbps when fast clean nodes exist) so large AI/dev installers never stall.
+    def _dl_speed(nm: str) -> float:
+        a = by_name.get(nm, {}).get("audit") or {}
+        return float(a.get("speed_mbps") or a.get("download_mbps") or 0.0)
+
+    def _dl_large(nm: str) -> float:
+        a = by_name.get(nm, {}).get("audit") or {}
+        return float(a.get("speed_large_mbps") or _dl_speed(nm))
+
+    def _dl_sort_key(nm: str):
+        a = by_name.get(nm, {}).get("audit") or {}
+        st = a.get("status", "unknown")
+        st_ord = {"clean": 0, "unknown": 1, "poisoned": 2, "abnormal": 3}.get(st, 1)
+        lat = int(a.get("latency_ms") or 9999)
+        return (st_ord, -_dl_speed(nm), -_dl_large(nm), lat, nm)
+
+    non_hk_alive = drop_abnormal([n for n in airport_nodes if not matches_region(n, "HK")])
+    if has_audit:
+        clean_non_hk = [n for n in non_hk_alive if node_status(n) == "clean"]
+        if clean_non_hk:
+            fast_15 = [n for n in clean_non_hk if _dl_speed(n) >= 15.0]
+            fast_10 = [n for n in clean_non_hk if _dl_speed(n) >= 10.0]
+            if len(fast_15) >= 2:
+                dl_cand = fast_15
+            elif len(fast_10) >= 2:
+                dl_cand = fast_10
+            else:
+                dl_cand = sorted(clean_non_hk, key=_dl_sort_key)[:8]
+            download_fast = _uniq(sorted(dl_cand, key=_dl_sort_key))
+        else:
+            download_fast = _uniq(sorted(non_hk_alive, key=_dl_sort_key)[:8]) or _uniq(reg_auto)
+    else:
+        non_hk_asia = [n for n in non_hk_alive if matches_region(n, "TW") or matches_region(n, "SG") or matches_region(n, "JP")]
+        download_fast = _uniq(non_hk_asia or non_hk_alive or reg_auto)
+
     us = rank_nodes(
         drop_abnormal(us_air + [n for n in ur_ranked + self_hosted_ranked if matches_region(n, "US")]),
         pinned_key="us_sticky",
@@ -614,6 +653,7 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
         "jp_sticky": jp_sticky,
         "sg_sticky": sg_sticky,
         "reg_auto": reg_auto,
+        "download_fast": download_fast,
         "hk": _uniq(hk),
         "jp": _uniq(jp_air),
         "sg": _uniq(sg_air),
@@ -728,6 +768,21 @@ def _get_direct_bypass_rules(store: ConfigStore | None, profile: dict | None = N
     return _dedup_pairs(rules)
 
 
+def _get_download_cdn_rules(store: ConfigStore | None, profile: dict | None = None) -> list[tuple[str, str]]:
+    """Return exact-DOMAIN high-speed static download CDN rules merged with optional site/profile download_cdn_domains."""
+    rules = list(HIGH_SPEED_DOWNLOAD_RULES)
+    extra_domains: list[str] = []
+    if store is not None:
+        extra_domains.extend((store.get_config().get("site") or {}).get("download_cdn_domains") or [])
+    if profile:
+        extra_domains.extend(profile.get("download_cdn_domains") or [])
+    for raw_dom in extra_domains:
+        dom = sanitize_domain(raw_dom)
+        if dom and "." in dom:
+            rules.append(("DOMAIN", dom))
+    return _dedup_pairs(rules)
+
+
 def _build_shadowrocket_google_quic_rules(store: ConfigStore | None, profile: dict, ai_group: str) -> list[str]:
     policy = _effective_google_quic_policy(store, profile)
     if policy == "allow":
@@ -767,7 +822,14 @@ def _build_singbox_google_quic_rule(store: ConfigStore | None, profile: dict, ai
     return rule
 
 
-def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_group: str, has_colab_tun: bool = False) -> list[str]:
+def _build_clash_rules(
+    store: ConfigStore,
+    profile: dict,
+    main_group: str,
+    ai_group: str,
+    has_colab_tun: bool = False,
+    download_group: str = G_DOWNLOAD,
+) -> list[str]:
     rules: list[str] = []
 
     # 1. Domestic encrypted DNS server IPs FIRST (no-resolve) so respect-rules: true never deadlocks proxy/direct DoH
@@ -791,9 +853,20 @@ def _build_clash_rules(store: ConfigStore, profile: dict, main_group: str, ai_gr
         for rtype, val in pr["reject"]:
             rules.append(f"{rtype},{val},REJECT")
 
-    # 3. Explicit Google/AI UDP/443 policy.  It never matches domestic QUIC
-    # domains such as Doubao/WeChat, so their UDP behavior is unchanged.
-    rules.extend(_build_clash_google_quic_rules(store, profile, ai_group))
+    # 3. Explicit Google/AI UDP/443 policy + High-speed static download CDN rules (strictly before AI/Google!).
+    # Under `reject` (default), QUIC reject stays first so Google/AI download CDNs cleanly fall back to fast TCP HTTP/2.
+    # Under `proxy`, download rules precede QUIC proxy so UDP/443 downloads stay in download_group instead of splitting.
+    quic_policy = _effective_google_quic_policy(store, profile)
+    dl_rules = [
+        f"{rtype},{val},{download_group},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{download_group}"
+        for rtype, val in _get_download_cdn_rules(store, profile)
+    ]
+    if quic_policy == "proxy":
+        rules.extend(dl_rules)
+        rules.extend(_build_clash_google_quic_rules(store, profile, ai_group))
+    else:
+        rules.extend(_build_clash_google_quic_rules(store, profile, ai_group))
+        rules.extend(dl_rules)
 
     # Authoritative merged Google/Google-CN/GoogleFCM/YouTube/AI rules MUST precede LAN_AND_CN_DIRECT_RULES & GEOIP,CN
     for rtype, val in get_merged_ai_google_rules(store):
@@ -890,7 +963,20 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
     if cls["sg_sticky"]:
         sub_groups.append(fallback_grp(G_SG_STICKY, cls["sg_sticky"]))
 
-    # 2. Dedicated & Regional Pools
+    # 2. Dedicated, High-Speed Download & Regional Pools
+    if cls["download_fast"]:
+        sub_groups.append({
+            "name": G_DOWNLOAD_AUTO,
+            "type": "url-test",
+            "proxies": cls["download_fast"],
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": 300,
+            "tolerance": 50,
+            "lazy": True,
+            "timeout": 8000,
+            "max-failed-times": 2,
+            "expected-status": 204,
+        })
     if cls["sg_ded"]:
         sub_groups.append(url_test(G_SG_DED, cls["sg_ded"]))
     if cls["jp_ded"]:
@@ -996,9 +1082,15 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
         + ["DIRECT"]
     )
 
+    download_choices = _uniq(
+        pick([G_DOWNLOAD_AUTO, G_TW, G_SG, G_JP, G_SG_STICKY, G_JP_STICKY, G_US_STICKY, G_REG_AUTO])
+        + [G_MAIN, "DIRECT"]
+    )
+
     proxy_groups = [
         select_grp(G_MAIN, main_choices),
         select_grp(G_AI, ai_choices),
+        select_grp(G_DOWNLOAD, download_choices),
     ]
     if has_relay_needed:
         proxy_groups.append(select_grp(G_RELAY, relay_choices))
@@ -1148,6 +1240,9 @@ def compile_shadowrocket_ruleset(profile: dict, category: str, store: ConfigStor
     elif category == "direct-bypass":
         for rtype, val in _get_direct_bypass_rules(store, profile):
             lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
+    elif category == "download-cdn":
+        for rtype, val in _get_download_cdn_rules(store, profile):
+            lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
     elif category == "direct":
         for rtype, val in get_merged_cn_rules(store, max_inline=MAX_INLINE_CN_RULES):
             lines.append(f"{rtype},{val},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val}")
@@ -1195,6 +1290,8 @@ def compile_shadowrocket_conf(
     """
     SR_MAIN = "🚀 节点选择"
     SR_AI = "🤖 AI-GOOGLE"
+    SR_DOWNLOAD = "⚡ 高速下载 CDN"
+    SR_DOWNLOAD_AUTO = "⚡ 下载高速 · 自动"
     SR_UR = "🏠 家宽专线 (UR)"
     SR_RELAY = "🔗 家宽前置中转"
     SR_RELAY_AUTO = "🔗 链式前置 · 自动"
@@ -1329,6 +1426,19 @@ def compile_shadowrocket_conf(
     sr_clean_list = lambda key: [m for m in sr_cls.get(key, []) if "," not in m and "=" not in m]
     sr_us_infi_explicit = sr_clean_list("us_infi")
     sr_reg_explicit = sr_clean_list("reg_auto")
+    sr_download_explicit = sr_clean_list("download_fast")
+    sr_download_members = _uniq([
+        *([SR_DOWNLOAD_AUTO] if sr_download_explicit else []),
+        SR_TW,
+        SR_SG,
+        SR_JP,
+        SR_SG_STICKY,
+        SR_JP_STICKY,
+        SR_US_STICKY,
+        SR_REG,
+        SR_MAIN,
+        "DIRECT",
+    ])
 
     if sr_is_compact and sr_us_infi_explicit:
         sr_us_infi_line = f"{SR_US_INFI} = url-test, {', '.join(sr_us_infi_explicit)}, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80"
@@ -1380,6 +1490,12 @@ def compile_shadowrocket_conf(
         "[Proxy Group]",
         f"{SR_MAIN} = select, {', '.join(sr_main_members)}",
         f"{SR_AI} = select, {', '.join(sr_ai_members)}",
+        f"{SR_DOWNLOAD} = select, {', '.join(sr_download_members)}",
+        *(
+            [f"{SR_DOWNLOAD_AUTO} = url-test, {', '.join(sr_download_explicit)}, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=50"]
+            if sr_download_explicit
+            else []
+        ),
         f"{SR_UR} = select, policy-regex-filter=(UR-|家宽|家寬|住宅|Residential)",
         f"{SR_RELAY} = select, {', '.join(sr_relay_members)}",
         *(
@@ -1411,6 +1527,7 @@ def compile_shadowrocket_conf(
     ]
 
     tok = profile.get("token", "")
+    sr_quic_policy = _effective_google_quic_policy(store, profile)
     if use_remote_rulesets and base_url and tok:
         b = base_url.rstrip("/")
         if pr:
@@ -1418,7 +1535,12 @@ def compile_shadowrocket_conf(
                 lines.append(f"DOMAIN-SUFFIX,{d},DIRECT")
             lines.append(f"RULE-SET,{b}/sub/{tok}/rules/personal-direct.list,DIRECT")
             lines.append(f"RULE-SET,{b}/sub/{tok}/rules/reject.list,REJECT")
-        lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
+        if sr_quic_policy == "proxy":
+            lines.append(f"RULE-SET,{b}/sub/{tok}/rules/download-cdn.list,{SR_DOWNLOAD}")
+            lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
+        else:
+            lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
+            lines.append(f"RULE-SET,{b}/sub/{tok}/rules/download-cdn.list,{SR_DOWNLOAD}")
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/ai-google.list,{SR_AI}")
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/direct-bypass.list,DIRECT")
         lines.append(f"RULE-SET,{b}/sub/{tok}/rules/proxy.list,{SR_MAIN}")
@@ -1431,7 +1553,16 @@ def compile_shadowrocket_conf(
                 lines.append(f"{rtype},{val},{SR_MAIN}")
             for rtype, val in pr["reject"]:
                 lines.append(f"{rtype},{val},REJECT")
-        lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
+        sr_dl_lines = [
+            f"{rtype},{val},{SR_DOWNLOAD},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_DOWNLOAD}"
+            for rtype, val in _get_download_cdn_rules(store, profile)
+        ]
+        if sr_quic_policy == "proxy":
+            lines.extend(sr_dl_lines)
+            lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
+        else:
+            lines.extend(_build_shadowrocket_google_quic_rules(store, profile, SR_AI))
+            lines.extend(sr_dl_lines)
         for rtype, val in get_merged_ai_google_rules(store):
             lines.append(f"{rtype},{val},{SR_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{SR_AI}")
         for rtype, val in _get_direct_bypass_rules(store, profile):
@@ -1744,6 +1875,7 @@ def compile_singbox_json(
         sub_groups.append(sb_sticky_urltest(G_SG_STICKY, flt(cls["sg_sticky"])))
 
     for tag, members, url in [
+        (G_DOWNLOAD_AUTO, flt(cls["download_fast"]), "https://www.gstatic.com/generate_204"),
         (G_SG_DED, flt(cls["sg_ded"]), "https://www.gstatic.com/generate_204"),
         (G_JP_DED, flt(cls["jp_ded"]), "https://www.gstatic.com/generate_204"),
         (G_US_INFI, flt(cls["us_infi"]), "https://chatgpt.com/cdn-cgi/trace"),
@@ -1795,9 +1927,14 @@ def compile_singbox_json(
         + ["DIRECT"]
     )
 
+    sb_download_choices = _uniq(
+        pick([G_DOWNLOAD_AUTO, G_TW, G_SG, G_JP, G_SG_STICKY, G_JP_STICKY, G_US_STICKY, G_REG_AUTO])
+        + [G_MAIN, "DIRECT"]
+    )
     outbounds = [
         sb_select(G_MAIN, main_choices),
         sb_select(G_AI, ai_choices),
+        sb_select(G_DOWNLOAD, sb_download_choices),
     ]
     if has_relay:
         outbounds.append(sb_select(G_RELAY, relay_choices))
@@ -1818,9 +1955,17 @@ def compile_singbox_json(
         route_rules.extend(_rules_to_singbox_route(pr["proxy"], G_MAIN))
         if pr["reject"]:
             route_rules.append({"domain": [v for _, v in pr["reject"]], "action": "reject"})
+    sb_quic_policy = _effective_google_quic_policy(store, profile)
     quic_rule = _build_singbox_google_quic_rule(store, profile, G_AI)
-    if quic_rule:
-        route_rules.append(quic_rule)
+    sb_dl_rules = _rules_to_singbox_route(_get_download_cdn_rules(store, profile), G_DOWNLOAD)
+    if sb_quic_policy == "proxy":
+        route_rules.extend(sb_dl_rules)
+        if quic_rule:
+            route_rules.append(quic_rule)
+    else:
+        if quic_rule:
+            route_rules.append(quic_rule)
+        route_rules.extend(sb_dl_rules)
     route_rules.extend(_rules_to_singbox_route(get_merged_ai_google_rules(store), G_AI))
     route_rules.extend(_rules_to_singbox_route(_get_direct_bypass_rules(store, profile), "DIRECT"))
     route_rules.extend(_rules_to_singbox_route(GLOBAL_PROXY_RULES, G_MAIN))
@@ -2042,6 +2187,7 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
     jp_sticky = flt(cls["jp_sticky"]) or flt(cls["jp"])
     sg_sticky = flt(cls["sg_sticky"]) or flt(cls["sg"])
     reg_auto = flt(cls["reg_auto"])
+    download_fast = flt(cls["download_fast"]) or flt(cls["jp_sticky"]) or flt(cls["sg_sticky"]) or reg_auto or flt(cls["all"])
     hk_list = flt(cls["hk"])
     jp_list = flt(cls["jp"])
     sg_list = flt(cls["sg"])
@@ -2074,6 +2220,8 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
         add_sub(G_JP_STICKY, f"{G_JP_STICKY} = fallback, {', '.join(jp_sticky)}, url={sf_probe}, interval=600, timeout=8")
     if sg_sticky:
         add_sub(G_SG_STICKY, f"{G_SG_STICKY} = fallback, {', '.join(sg_sticky)}, url={sf_probe}, interval=600, timeout=8")
+    if download_fast:
+        add_sub(G_DOWNLOAD_AUTO, f"{G_DOWNLOAD_AUTO} = url-test, {', '.join(download_fast)}, url={sf_probe}, interval=300, tolerance=50")
     if reg_auto:
         add_sub(G_REG_AUTO, f"{G_REG_AUTO} = url-test, {', '.join(reg_auto)}, url={sf_probe}, interval=300, tolerance=80")
     for gname, members in ((G_HK, hk_list), (G_JP, jp_list), (G_SG, sg_list), (G_US, us_list), (G_TW, tw_list), (G_UK, uk_list), (G_KR, kr_list)):
@@ -2099,9 +2247,14 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
         + ["DIRECT"]
     )
 
+    sf_download_choices = _uniq(
+        pick([G_DOWNLOAD_AUTO, G_TW, G_SG, G_JP, G_SG_STICKY, G_JP_STICKY, G_US_STICKY, G_REG_AUTO])
+        + [G_MAIN, "DIRECT"]
+    )
     top_groups = [
         f"{G_MAIN} = select, {', '.join(main_choices)}",
         f"{G_AI} = select, {', '.join(ai_choices)}",
+        f"{G_DOWNLOAD} = select, {', '.join(sf_download_choices)}",
     ]
     if has_relay:
         top_groups.append(f"{G_RELAY} = select, {', '.join(relay_choices)}")
@@ -2150,7 +2303,17 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
         for rtype, val in pr["reject"]:
             lines.append(f"{rtype},{val},REJECT")
 
-    lines.extend(_build_surfboard_google_quic_rules(store, profile, G_AI))
+    sf_quic_policy = _effective_google_quic_policy(store, profile)
+    sf_dl_lines = [
+        f"{rtype},{val},{G_DOWNLOAD},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_DOWNLOAD}"
+        for rtype, val in _get_download_cdn_rules(store, profile)
+    ]
+    if sf_quic_policy == "proxy":
+        lines.extend(sf_dl_lines)
+        lines.extend(_build_surfboard_google_quic_rules(store, profile, G_AI))
+    else:
+        lines.extend(_build_surfboard_google_quic_rules(store, profile, G_AI))
+        lines.extend(sf_dl_lines)
     for rtype, val in get_merged_ai_google_rules(store):
         lines.append(f"{rtype},{val},{G_AI},no-resolve" if rtype in ("IP-CIDR", "IP-CIDR6") else f"{rtype},{val},{G_AI}")
     for rtype, val in _get_direct_bypass_rules(store, profile):

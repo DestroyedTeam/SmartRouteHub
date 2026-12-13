@@ -2,6 +2,15 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.3.4] - 2026-12-13
+
+### Added
+- **Dedicated High-Speed Static Download CDN Group (`⚡ 高速下载 CDN` / `⚡ 下载高速 · 自动`) (`app/rules.py`, `app/compilers.py`, `app/server.py`)**:
+  - Added exact-`DOMAIN` `HIGH_SPEED_DOWNLOAD_RULES` for pure static binary/package/auto-updater CDNs (`downloads.claude.ai`, `releases.openai.com`, `persistent.oaistatic.com`, `storage.googleapis.com`, `antigravity-{cli,hub}-auto-updater-*.run.app`, `dl.google.com`, `edgedl.me.gvt1.com`, `redirector.gvt1.com`, `downloads.cursor.com`, `cursor.blob.core.windows.net`, `release-assets/objects/pkg-containers.githubusercontent.com`, `codeload.github.com`, `ghcr.io`, `cdn.playwright.dev`, `registry.npmjs.org`, `files.pythonhosted.org`, plus optional `site/profile.download_cdn_domains`).
+  - Routed strictly before `AI_GOOGLE_RULES` and `GLOBAL_PROXY_RULES` across Clash/Karing, Shadowrocket (inline & `/sub/<token>/rules/download-cdn.list`), Surfboard, and Sing-box so large 320MB+ AI/dev updates (`claude update`, Codex, Antigravity, Cursor, GitHub Releases) never time out on low-bandwidth sticky US AI nodes.
+  - Strictly isolates static download hosts from login/OAuth/API inference domains (`claude.ai`, `api.anthropic.com`, `chatgpt.com`, `auth.openai.com`, `api.openai.com`, `accounts.google.com`, `antigravity.google`, `generativelanguage.googleapis.com`, `cdn.oaistatic.com`, `cursor.com`, `github.com`, `pypi.org`), all of which remain in `🤖 Google & AI (干净防送中)` / `🚀 节点选择`.
+  - `⚡ 下载高速 · 自动` selects only **clean (`✅`), non-HK (avoiding AI geo-blocks), non-residential, high-bandwidth (≥15 Mbps)** nodes (e.g. TW/SG/JP 20–52 Mbps / 63–155 Mbps steady) with graceful fallbacks, and coordinates cleanly with all 3 `google_quic_policy` modes (`reject`, `proxy`, `allow`).
+
 ## [2.3.3] - 2026-12-13
 
 ### Changed
