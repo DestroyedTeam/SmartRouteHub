@@ -383,8 +383,8 @@ def make_handler(app: SmartRouteServer):
                     site = cfg.setdefault("site", {})
                     site["audit_interval_hours"] = hours
                     if concurrency_raw is not None:
-                        site["speed_test_concurrency"] = max(1, min(4, int(concurrency_raw or 1)))
-                    return int(site.get("speed_test_concurrency", 1) or 1)
+                        site["speed_test_concurrency"] = max(1, min(8, int(concurrency_raw or 4)))
+                    return max(1, min(8, int(site.get("speed_test_concurrency", 4) or 4)))
                 conc = app.store.update(_set_ah)
                 self._send_json(200, {"ok": True, "audit_interval_hours": hours, "speed_test_concurrency": conc})
                 return

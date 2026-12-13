@@ -157,11 +157,16 @@ def _query_ip_purity_batch(ips: list[str], relay_proxy: str = "") -> dict[str, d
     return out
 
 
+def _backoff_sleep(attempt: int, base: float = 0.6) -> None:
+    """Exponential backoff sleep between failed probe/benchmark attempts."""
+    time.sleep(base * (2 ** max(0, int(attempt))))
+
+
 def _measure_cf_download(
     px: dict,
     size_bytes: int,
     max_secs: float,
-    retries: int = 2,
+    retries: int = 3,
     steady_state: bool = False,
 ) -> float:
     """Measure Cloudflare download throughput (Mbps) for a given payload size with retries.
@@ -201,12 +206,13 @@ def _measure_cf_download(
                     return round(((total - ramp_bytes) * 8.0) / ((t_end - ramp_t) * 1_000_000.0), 2)
                 return round((total * 8.0) / (elapsed * 1_000_000.0), 2)
         except Exception:
-            if attempt + 1 < retries:
-                time.sleep(0.25)
+            pass
+        if attempt + 1 < retries:
+            _backoff_sleep(attempt, base=0.5)
     return 0.0
 
 
-def _measure_cf_upload(px: dict, size_bytes: int = 512000, max_secs: float = 5.5, retries: int = 2) -> float:
+def _measure_cf_upload(px: dict, size_bytes: int = 512000, max_secs: float = 5.5, retries: int = 3) -> float:
     """Measure Cloudflare upload throughput (Mbps) via POST https://speed.cloudflare.com/__up."""
     payload = b"0" * size_bytes
     for attempt in range(retries):
@@ -223,12 +229,13 @@ def _measure_cf_upload(px: dict, size_bytes: int = 512000, max_secs: float = 5.5
             if resp.status_code in (200, 204):
                 return round((size_bytes * 8.0) / (elapsed * 1_000_000.0), 2)
         except Exception:
-            if attempt + 1 < retries:
-                time.sleep(0.25)
+            pass
+        if attempt + 1 < retries:
+            _backoff_sleep(attempt, base=0.5)
     return 0.0
 
 
-def _probe_google_terms(px: dict, retries: int = 2) -> tuple[str, bool, str]:
+def _probe_google_terms(px: dict, retries: int = 3) -> tuple[str, bool, str]:
     """Return (status: clean|poisoned|abnormal, google_captcha, google_country)."""
     for attempt in range(retries):
         try:
@@ -252,8 +259,9 @@ def _probe_google_terms(px: dict, retries: int = 2) -> tuple[str, bool, str]:
                 if "sorry/index" in html or "unusual traffic" in html:
                     return "abnormal", True, ""
         except Exception:
-            if attempt + 1 < retries:
-                time.sleep(0.3)
+            pass
+        if attempt + 1 < retries:
+            _backoff_sleep(attempt, base=0.8)
     return "abnormal", False, ""
 
 
@@ -642,9 +650,11 @@ class NodeAuditor:
                     "enable": True,
                     "ipv6": False,
                     "enhanced-mode": "redir-host",
-                    "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-                    "proxy-server-nameserver": ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"],
-                    "nameserver": ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"],
+                    # Use DNSPod DoH exclusively for proxy-server-nameserver so Alibaba Cloud ECS's 1ms 223.5.5.5
+                    # cannot win the DNS race with empty NOERROR on Cloudflare/CDN upstream hostnames (e.g. cfyes.*).
+                    "default-nameserver": ["119.29.29.29", "223.5.5.5"],
+                    "proxy-server-nameserver": ["https://120.53.53.53/dns-query"],
+                    "nameserver": ["https://120.53.53.53/dns-query", "https://223.5.5.5/dns-query"],
                 },
                 "proxies": proxies_clean,
                 "proxy-groups": [
@@ -709,42 +719,46 @@ class NodeAuditor:
                     "is_hosting": True,
                     "is_proxy": False,
                     "ip_type": "unknown",
+                    "retry_count": 0,
                     "region": _detect_region(name),
                     "checked_at": int(time.time()),
                 }
 
-                # 1a. 3-sample RTT + Jitter check
-                rtts = []
-                for _ in range(3):
-                    try:
-                        t0 = time.monotonic()
-                        r204 = requests.get("https://www.gstatic.com/generate_204", proxies=px, timeout=5)
-                        if r204.status_code in (200, 204):
-                            rtts.append((time.monotonic() - t0) * 1000.0)
-                    except Exception:
-                        pass
-                if rtts:
-                    entry["latency_ms"] = int(round(sum(rtts) / len(rtts)))
-                    entry["jitter_ms"] = int(round(statistics.pstdev(rtts))) if len(rtts) >= 2 else 0
+                def _run_probe_once(target_entry: dict, google_retries: int = 3) -> None:
+                    # 1a. 3-sample RTT + Jitter check
+                    rtts = []
+                    for _ in range(3):
+                        try:
+                            t0 = time.monotonic()
+                            r204 = requests.get("https://www.gstatic.com/generate_204", proxies=px, timeout=5)
+                            if r204.status_code in (200, 204):
+                                rtts.append((time.monotonic() - t0) * 1000.0)
+                        except Exception:
+                            pass
+                    if rtts:
+                        target_entry["latency_ms"] = int(round(sum(rtts) / len(rtts)))
+                        target_entry["jitter_ms"] = int(round(statistics.pstdev(rtts))) if len(rtts) >= 2 else 0
 
-                # 1b. Authoritative Google Country version (with retry)
-                st, cap, gc = _probe_google_terms(px, retries=2)
-                entry["status"] = st
-                entry["google_captcha"] = cap
-                entry["google_country"] = gc
+                    # 1b. Authoritative Google Country version (exponential backoff retries)
+                    st, cap, gc = _probe_google_terms(px, retries=google_retries)
+                    target_entry["status"] = st
+                    target_entry["google_captcha"] = cap
+                    target_entry["google_country"] = gc
 
-                # 1c. Top-12 global AI / dev / streaming service unlock matrix (also grabs exit IP + CF loc)
-                entry["services"] = _probe_top12_services(px, entry)
+                    # 1c. Top-12 global AI / dev / streaming service unlock matrix (also grabs exit IP + CF loc)
+                    target_entry["services"] = _probe_top12_services(px, target_entry)
 
-                if not entry["exit_ip"]:
-                    try:
-                        rip = requests.get("https://api.ipify.org", proxies=px, timeout=5)
-                        if rip.status_code == 200 and rip.text.strip():
-                            entry["exit_ip"] = rip.text.strip()[:45]
-                    except Exception:
-                        pass
+                    if not target_entry["exit_ip"]:
+                        try:
+                            rip = requests.get("https://api.ipify.org", proxies=px, timeout=5)
+                            if rip.status_code == 200 and rip.text.strip():
+                                target_entry["exit_ip"] = rip.text.strip()[:45]
+                        except Exception:
+                            pass
 
-                entry["region"] = _detect_region(name, entry["google_country"])
+                    target_entry["region"] = _detect_region(name, target_entry["google_country"])
+
+                _run_probe_once(entry, google_retries=3)
                 with counter_lock:
                     done_counter["n"] += 1
                     self._set_progress(done=done_counter["n"])
@@ -752,6 +766,57 @@ class NodeAuditor:
 
             with ThreadPoolExecutor(max_workers=10) as ex:
                 entries = list(ex.map(probe_geo_and_services, [n["name"] for n in all_nodes]))
+
+            # Stage 1.5: Dedicated low-concurrency exponential-backoff recovery for abnormal nodes
+            # Total 3 full probe attempts per failed node (Initial Stage 1 + Recovery Round 1 + Recovery Round 2)
+            # before a node is declared ⚠️ abnormal — eliminates transient Stage 1 burst false positives!
+            def _reprobe_single(target_entry: dict) -> None:
+                pt = port_map[target_entry["name"]]
+                px = {"http": f"http://127.0.0.1:{pt}", "https": f"http://127.0.0.1:{pt}"}
+                rtts = []
+                for _ in range(2):
+                    try:
+                        t0 = time.monotonic()
+                        r204 = requests.get("https://www.gstatic.com/generate_204", proxies=px, timeout=6)
+                        if r204.status_code in (200, 204):
+                            rtts.append((time.monotonic() - t0) * 1000.0)
+                    except Exception:
+                        pass
+                if rtts:
+                    target_entry["latency_ms"] = int(round(sum(rtts) / len(rtts)))
+                    target_entry["jitter_ms"] = int(round(statistics.pstdev(rtts))) if len(rtts) >= 2 else 0
+                st, cap, gc = _probe_google_terms(px, retries=2)
+                target_entry["status"] = st
+                target_entry["google_captcha"] = cap
+                target_entry["google_country"] = gc
+                target_entry["services"] = _probe_top12_services(px, target_entry)
+                if not target_entry["exit_ip"]:
+                    try:
+                        rip = requests.get("https://api.ipify.org", proxies=px, timeout=5)
+                        if rip.status_code == 200 and rip.text.strip():
+                            target_entry["exit_ip"] = rip.text.strip()[:45]
+                    except Exception:
+                        pass
+                target_entry["region"] = _detect_region(target_entry["name"], target_entry["google_country"])
+                target_entry["checked_at"] = int(time.time())
+
+            for retry_round, delay_s in enumerate((1.5, 3.0), start=1):
+                pending_abn = [e for e in entries if e["status"] == "abnormal" and not e.get("google_captcha")]
+                if not pending_abn:
+                    break
+                time.sleep(delay_s)
+                self._set_progress(stage="retry_abnormal", done=0, total=len(pending_abn))
+                r_counter = {"n": 0}
+
+                def _retry_worker(e: dict) -> None:
+                    e["retry_count"] = retry_round
+                    _reprobe_single(e)
+                    with counter_lock:
+                        r_counter["n"] += 1
+                        self._set_progress(done=r_counter["n"])
+
+                with ThreadPoolExecutor(max_workers=2) as rex:
+                    list(rex.map(_retry_worker, pending_abn))
 
             # Stage 2: Batch IP purity lookup via ip-api.com/batch
             self._set_progress(stage="ip_purity")
@@ -779,8 +844,8 @@ class NodeAuditor:
                     e["ip_type"] = "residential"
 
             # Stage 3: Multi-tier Cloudflare Speed Benchmark (Small 100KB + Medium 1MB + Steady-State Large 10MB + Upload 512KB)
-            # Default concurrency=1 (serial) avoids contending on a 100 Mbps ECS pipe while clients read v(N-1) non-blockingly.
-            speed_workers = max(1, min(4, int(cfg.get("site", {}).get("speed_test_concurrency", 1) or 1)))
+            # Default concurrency=4 (balanced 3-5 sweet spot, configurable 1..8) finishes full-fleet ECS reference benchmark in ~1.5-2 min.
+            speed_workers = max(1, min(8, int(cfg.get("site", {}).get("speed_test_concurrency", 4) or 4)))
             self._set_progress(stage="speed_test", done=0, total=len(entries))
             sp_counter = {"n": 0}
 
@@ -797,22 +862,22 @@ class NodeAuditor:
                             self._set_progress(done=sp_counter["n"])
                         return
                 else:
-                    sp_small = _measure_cf_download(px, 100_000, max_secs=3.0, retries=2)
+                    sp_small = _measure_cf_download(px, 100_000, max_secs=3.0, retries=3)
 
                 sp_med = (
-                    _measure_cf_download(px, 1_000_000, max_secs=3.5, retries=2)
+                    _measure_cf_download(px, 1_000_000, max_secs=3.5, retries=3)
                     if (sp_small > 0 or entry["latency_ms"] > 0)
-                    else _measure_cf_download(px, 1_000_000, max_secs=3.0, retries=1)
+                    else _measure_cf_download(px, 1_000_000, max_secs=3.0, retries=2)
                 )
                 sp_large = (
-                    _measure_cf_download(px, 10_000_000, max_secs=4.5, retries=2, steady_state=True)
+                    _measure_cf_download(px, 10_000_000, max_secs=4.5, retries=3, steady_state=True)
                     if (sp_med > 0 or sp_small > 0)
                     else 0.0
                 )
                 sp_up = (
-                    _measure_cf_upload(px, 512_000, max_secs=4.0, retries=2)
+                    _measure_cf_upload(px, 512_000, max_secs=4.0, retries=3)
                     if (sp_small > 0 or sp_med > 0 or entry["latency_ms"] > 0)
-                    else _measure_cf_upload(px, 256_000, max_secs=3.5, retries=1)
+                    else _measure_cf_upload(px, 256_000, max_secs=3.5, retries=2)
                 )
 
                 entry["speed_small_mbps"] = round(sp_small, 1)

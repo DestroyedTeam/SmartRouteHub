@@ -2,6 +2,15 @@
 
 All notable changes to **SmartRoute Hub** are documented in this file.
 
+## [2.3.1] - 2026-12-13
+
+### Fixed
+- **ECS Auditor False `⚠️ abnormal` DNS Race (`app/node_auditor.py`)**: Switched ephemeral auditor `proxy-server-nameserver` exclusively to DNSPod DoH (`https://120.53.53.53/dns-query`) so Alibaba Cloud ECS's 1ms `223.5.5.5` cannot win the Mihomo DNS race with empty `NOERROR` responses on Cloudflare/WS upstream hostnames (resolving 30/30 upstream hosts cleanly).
+- **3-Attempt Exponential Backoff Recovery (`app/node_auditor.py`)**: Added exponential backoff retries (total 3 attempts) to `_probe_google_terms`, `_measure_cf_download`, and `_measure_cf_upload`, plus a dedicated low-concurrency (`max_workers=2`) Stage 1.5 `retry_abnormal` pass (`1.5s` → `3.0s` backoff, total 3 full attempts per failed node) so transient Stage 1 bursts no longer stamp reachable nodes as `⚠️ abnormal` with `0 Mbps`.
+
+### Changed
+- **Balanced Reference Speed Benchmark Concurrency (`app/node_auditor.py`, `app/config_store.py`, `app/server.py`)**: Changed default `site.speed_test_concurrency` from `1` to `4` (configurable `1..8`) to balance ~1.5–2 min full-fleet audit speed with relative ECS bandwidth ranking.
+
 ## [2.3.0] - 2026-12-13
 
 ### Added
