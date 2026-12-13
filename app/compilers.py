@@ -503,19 +503,20 @@ def classify_nodes(nodes: list[dict], audit_data: dict | None = None) -> dict[st
     us_infi = rank_nodes([n for n in airport_nodes if matches_region(n, "US") and is_infini(n)], pinned_key="us_sticky")
 
     # Unified high-availability front-relay pool (shared by UR residential + self_hosted chained nodes):
-    # Tier 0: ALL non-abnormal upstream AnyTLS nodes (HK -> TW -> SG -> JP -> US -> other, by speed/latency)
-    # Tier 1: ALL non-abnormal upstream non-XTLS-Vision backups (HK -> TW -> SG -> JP -> US -> other)
+    # Tier 0: ALL non-abnormal upstream AnyTLS nodes (HK -> US -> TW -> SG -> JP -> other, by speed/latency)
+    # Tier 1: ALL non-abnormal upstream non-XTLS-Vision backups (HK -> US -> TW -> SG -> JP -> other)
+    # Reflects peak-hour chained measurements (HK 8.73 > US 1.97 > TW 1.07 > SG 0.55 > JP 0.11 Mbps).
     # Note: Front-hop Google GeoIP status does NOT affect destination IP (the destination only sees the chained exit IP).
     def _relay_region_ord(nm: str) -> int:
         if matches_region(nm, "HK"):
             return 0
-        if matches_region(nm, "TW"):
-            return 1
-        if matches_region(nm, "SG"):
-            return 2
-        if matches_region(nm, "JP"):
-            return 3
         if matches_region(nm, "US"):
+            return 1
+        if matches_region(nm, "TW"):
+            return 2
+        if matches_region(nm, "SG"):
+            return 3
+        if matches_region(nm, "JP"):
             return 4
         return 5
 
@@ -1078,7 +1079,7 @@ def compile_clash_meta(store: ConfigStore, profile: dict) -> tuple[str, dict]:
     relay_auto_members = _uniq(cls["relay_pool"] + ["DIRECT"])
     relay_choices = _uniq(
         ([G_RELAY_AUTO] if cls["relay_pool"] else [])
-        + pick([G_HK, G_TW, G_SG, G_JP, G_US, G_REG_AUTO, G_SG_STICKY, G_JP_STICKY, G_US_STICKY])
+        + pick([G_HK, G_US, G_TW, G_SG, G_JP, G_REG_AUTO, G_US_STICKY, G_SG_STICKY, G_JP_STICKY])
         + ["DIRECT"]
     )
 
@@ -1333,7 +1334,6 @@ def compile_shadowrocket_conf(
         if code in COUNTRY_BY_CODE
     ]
     sr_dyn_names = [gname for gname, _rx, _url in sr_dyn_defs]
-    sr_relay_explicit = [m for m in sr_cls.get("relay_pool", []) if "," not in m and "=" not in m]
 
     sr_ai_members = _uniq([
         sr_ai_first,
@@ -1378,13 +1378,14 @@ def compile_shadowrocket_conf(
         SR_ALL,
     ])
     sr_relay_members = _uniq([
-        *([SR_RELAY_AUTO] if sr_relay_explicit else []),
+        SR_RELAY_AUTO,
         SR_HK,
+        SR_US,
         SR_TW,
         SR_SG,
         SR_JP,
-        SR_US,
         SR_REG,
+        SR_US_STICKY,
         SR_SG_STICKY,
         SR_JP_STICKY,
         "DIRECT",
@@ -1400,11 +1401,16 @@ def compile_shadowrocket_conf(
     # SR-F02 / SR-R2-02: Gate dynamic regex on show_status_badge & match emoji vs ASCII badge_style!
     use_dynamic_tags = bool(audit_data.get("nodes")) and bool(profile.get("show_status_badge", True))
     use_ascii_badge = str(profile.get("badge_style", "emoji") or "emoji").strip().lower() == "ascii"
+    # ER-009 (v2.3.5): Shadowrocket uppercases explicit [Proxy Group] member names on parse/edit and refreshes .conf
+    # independently of .yaml (8h Mbps/ms updates). Therefore EVERY Shadowrocket node-matching group MUST use
+    # case- and speed-decoupled `policy-regex-filter=` with ZERO literal node names / Mbps / ms anywhere in [Proxy Group]!
     if use_dynamic_tags and use_ascii_badge:
         re_us_clean = r"^\[OK\](?!.*UR-).*(US|美国)"
         re_jp_clean = r"^\[OK\](?!.*UR-).*(JP|日本)"
         re_sg_clean = r"^\[OK\](?!.*UR-).*(SG|新加坡)"
-        re_us_infi = r"^\[OK\].*\[AnyTLS\].*US"
+        re_us_infi = r"^\[OK\](?!.*(UR-|· Self|· Res)).*(US|美国)"
+        re_reg_auto = r"^\[OK\](?!.*(UR-|· Self|· Res|TR|土耳其|AR|阿根廷)).*"
+        re_relay_auto = r"^\[OK\](?!.*(UR-|· Self|· Res|JP|日本|TR|土耳其|AR|阿根廷)).*(US|TW|SG|美国|台湾|新加坡)"
         re_download_fast = r"^\[OK\](?!.*(HK|香港|UR-|· Self|· Res)).*"
         re_alive_guard = r"^(?!\[WARN\])(?!.*(剩余|到期|INFI|無法|官網))"
     elif use_dynamic_tags:
@@ -1412,25 +1418,21 @@ def compile_shadowrocket_conf(
         re_us_clean = r"^✅(?!.*UR-).*(US|美国)"
         re_jp_clean = r"^✅(?!.*UR-).*(JP|日本)"
         re_sg_clean = r"^✅(?!.*UR-).*(SG|新加坡)"
-        re_us_infi = r"^✅.*\[AnyTLS\].*US"
+        re_us_infi = r"^✅(?!.*(UR-|· Self|· Res)).*(US|美国)"
+        re_reg_auto = r"^✅(?!.*(UR-|· Self|· Res|TR|土耳其|AR|阿根廷)).*"
+        re_relay_auto = r"^✅(?!.*(UR-|· Self|· Res|JP|日本|TR|土耳其|AR|阿根廷)).*(US|TW|SG|美国|台湾|新加坡)"
         re_download_fast = r"^✅(?!.*(HK|香港|UR-|· Self|· Res)).*"
         re_alive_guard = r"^(?!⚠️)(?!.*(剩余|到期|INFI|無法|官網))"
     else:
-        re_us_clean = r"\[AnyTLS\].*US"
-        re_jp_clean = r"日本高速0[1245]\|BGP\|CUCM"
-        re_sg_clean = r"\[AnyTLS\].*SG 01"
-        re_us_infi = r"\[AnyTLS\].*US"
+        re_us_clean = r"^(?!⚠️)(?!.*(UR-|· Self|· Res|剩余|到期|INFI|無法|官網)).*(US|美国)"
+        re_jp_clean = r"^(?!⚠️)(?!.*(UR-|· Self|· Res|剩余|到期|INFI|無法|官網)).*(JP|日本)"
+        re_sg_clean = r"^(?!⚠️)(?!.*(UR-|· Self|· Res|剩余|到期|INFI|無法|官網)).*(SG|新加坡)"
+        re_us_infi = r"^(?!⚠️)(?!.*(UR-|· Self|· Res|剩余|到期|INFI|無法|官網)).*(US|美国)"
+        re_reg_auto = r"^(?!⚠️)(?!.*(UR-|· Self|· Res|TR|土耳其|AR|阿根廷|剩余|到期|INFI|無法|官網)).*(HK|TW|SG|JP|US|香港|台湾|新加坡|日本|美国)"
+        re_relay_auto = r"^(?!⚠️)(?!.*(UR-|· Self|· Res|JP|日本|TR|土耳其|AR|阿根廷|剩余|到期|INFI|無法|官網)).*(US|TW|SG|美国|台湾|新加坡)"
         re_download_fast = r"^(?!⚠️)(?!.*(HK|香港|UR-|· Self|· Res|剩余|到期|INFI|無法|官網)).*(TW|SG|JP|US|台湾|新加坡|日本|美国)"
         re_alive_guard = r"^(?!.*(剩余|到期|INFI|無法|官網))"
 
-    sr_is_compact = str(profile.get("node_name_style") or "compact").strip().lower() != "raw"
-    # SR-PR3-01 / v2.3.0 / ER-008: Explicit upstream members for unified SR_RELAY_AUTO (and compact SR_US_INFI/SR_REG,
-    # plus compact no-badge sticky/dedicated fallback pools) guarantees zero UR-/self_hosted self-loops and zero empty groups!
-    sr_clean_list = lambda key: [m for m in sr_cls.get(key, []) if "," not in m and "=" not in m]
-    sr_us_infi_explicit = sr_clean_list("us_infi")
-    sr_reg_explicit = sr_clean_list("reg_auto")
-    # SR-PR8-01 / ER-009: Shadowrocket uppercases explicit [Proxy Group] member names on parse/edit and refreshes
-    # .conf independently of .yaml (8h Mbps/ms churn), so SR_DOWNLOAD_AUTO MUST use policy-regex-filter (never literal names!).
     sr_download_members = _uniq([
         SR_DOWNLOAD_AUTO,
         SR_TW,
@@ -1444,30 +1446,11 @@ def compile_shadowrocket_conf(
         "DIRECT",
     ])
 
-    if sr_is_compact and sr_us_infi_explicit:
-        sr_us_infi_line = f"{SR_US_INFI} = url-test, {', '.join(sr_us_infi_explicit)}, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80"
-    else:
-        sr_us_infi_line = f"{SR_US_INFI} = url-test, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_us_infi}"
+    sr_us_infi_line = f"{SR_US_INFI} = url-test, url=https://chatgpt.com/cdn-cgi/trace, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_us_infi}"
+    sr_reg_line = f"{SR_REG} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_reg_auto}"
 
-    if sr_is_compact and sr_reg_explicit:
-        sr_reg_line = f"{SR_REG} = url-test, {', '.join(sr_reg_explicit)}, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80"
-    else:
-        sr_reg_line = f"{SR_REG} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80, policy-regex-filter={re_alive_guard}.*((香港|日本|新加坡)高速|\\[AnyTLS\\].*(HK|JP|SG))"
-
-    def _sr_sticky_or_ded_line(gname: str, gtype: str, cls_key: str, regex_pat: str) -> str:
+    def _sr_sticky_or_ded_line(gname: str, gtype: str, _cls_key: str, regex_pat: str) -> str:
         extra = "url=https://www.gstatic.com/generate_204, interval=600, timeout=8" if gtype == "fallback" else "url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=80"
-        if sr_is_compact and not use_dynamic_tags:
-            members = sr_clean_list(cls_key)
-            if members:
-                return f"{gname} = {gtype}, {', '.join(members)}, {extra}"
-            fallback_rx = {
-                "us_sticky": r"^(?!.*UR-).*(US|美国)",
-                "jp_sticky": r"^(?!.*UR-).*(JP|日本)",
-                "sg_sticky": r"^(?!.*UR-).*(SG|新加坡)",
-                "sg_ded": r"^(?!.*UR-).*(SG|新加坡)",
-                "jp_ded": r"^(?!.*UR-).*(JP|日本)",
-            }.get(cls_key, regex_pat)
-            return f"{gname} = {gtype}, {extra}, policy-regex-filter={fallback_rx}"
         return f"{gname} = {gtype}, {extra}, policy-regex-filter={regex_pat}"
 
     lines = [
@@ -1498,11 +1481,7 @@ def compile_shadowrocket_conf(
         f"{SR_DOWNLOAD_AUTO} = url-test, url=https://www.gstatic.com/generate_204, interval=300, timeout=8, tolerance=50, policy-regex-filter={re_download_fast}",
         f"{SR_UR} = select, policy-regex-filter=(UR-|家宽|家寬|住宅|Residential)",
         f"{SR_RELAY} = select, {', '.join(sr_relay_members)}",
-        *(
-            [f"{SR_RELAY_AUTO} = fallback, {', '.join(sr_relay_explicit)}, DIRECT, url=https://www.gstatic.com/generate_204, interval=600, timeout=8"]
-            if sr_relay_explicit
-            else []
-        ),
+        f"{SR_RELAY_AUTO} = fallback, url=https://www.gstatic.com/generate_204, interval=600, timeout=8, policy-regex-filter={re_relay_auto}",
         _sr_sticky_or_ded_line(SR_US_STICKY, "fallback", "us_sticky", re_us_clean),
         _sr_sticky_or_ded_line(SR_JP_STICKY, "fallback", "jp_sticky", re_jp_clean),
         _sr_sticky_or_ded_line(SR_SG_STICKY, "fallback", "sg_sticky", re_sg_clean),
@@ -1923,7 +1902,7 @@ def compile_singbox_json(
     sb_relay_pool = flt(cls["relay_pool"])
     relay_choices = _uniq(
         ([G_RELAY_AUTO] if sb_relay_pool else [])
-        + pick([G_HK, G_TW, G_SG, G_JP, G_US, G_REG_AUTO, G_SG_STICKY, G_JP_STICKY, G_US_STICKY])
+        + pick([G_HK, G_US, G_TW, G_SG, G_JP, G_REG_AUTO, G_US_STICKY, G_SG_STICKY, G_JP_STICKY])
         + ["DIRECT"]
     )
 
@@ -2243,7 +2222,7 @@ def compile_surfboard_conf(store: ConfigStore, profile: dict, base_url: str = ""
     sf_relay_pool = flt(cls["relay_pool"])
     relay_choices = _uniq(
         ([G_RELAY_AUTO] if sf_relay_pool else [])
-        + pick([G_HK, G_TW, G_SG, G_JP, G_US, G_REG_AUTO, G_SG_STICKY, G_JP_STICKY])
+        + pick([G_HK, G_US, G_TW, G_SG, G_JP, G_REG_AUTO, G_US_STICKY, G_SG_STICKY, G_JP_STICKY])
         + ["DIRECT"]
     )
 

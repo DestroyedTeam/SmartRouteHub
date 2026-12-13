@@ -331,7 +331,7 @@ def render_web_ui(base_path: str) -> str:
       <div class="brand">
         <div class="brand-mark">SR</div>
         <div>
-          <h1>SmartRoute Hub <span class="pill ok">v2.3.4 高速下载 CDN 分流与清爽命名引擎</span></h1>
+          <h1>SmartRoute Hub <span class="pill ok">v2.3.5 全分组小火箭正则与链式前置优化</span></h1>
           <div class="brand-sub" id="baseInfo">加载中...</div>
         </div>
       </div>
@@ -818,8 +818,8 @@ function renderSubscriptions() {{
   const tok = prof.token;
   const allCards = [
     {{ plat: ['ios','android','desktop'], tag: '自动适配', title: '⚡ 万能自动识别订阅', desc: '按客户端 UA 自动输出 Clash / Shadowrocket / Surfboard / Hiddify / Sing-box', url: `${{baseUrl}}/sub/${{tok}}` }},
-    {{ plat: ['desktop','android'], tag: 'macOS / Win / Android', title: '🖥️ Clash Party / Verge / Mihomo / FlClash', desc: '完整 Mihomo YAML：无死锁 DoH + 动态干净粘性 fallback + 实测带宽标签', url: `${{baseUrl}}/sub/${{tok}}/clash.yaml` }},
-    {{ plat: ['ios','android','desktop'], tag: '全平台推荐', title: '📱 Karing（iOS / Android / 桌面）', desc: '默认清爽英文缩写命名 + ✅/🔴送中 + Mbps · ms 实测（可选 ?name_style=raw / ?stable=1 / ?badge_style=ascii）', url: `${{baseUrl}}/sub/${{tok}}/karing.yaml` }},
+    {{ plat: ['desktop','android'], tag: 'macOS / Win / Android 首选', title: '🖥️ Clash Party / FlClash / CMFA / Mihomo', desc: '安卓原生满血 Mihomo 首选 FlClash / CMFA：完整支持 dialer-proxy 链式前置 + 粘性 fallback + 高速下载 CDN', url: `${{baseUrl}}/sub/${{tok}}/clash.yaml` }},
+    {{ plat: ['ios','android','desktop'], tag: '轻量通用', title: '📱 Karing（iOS / Android / 桌面）', desc: '默认清爽英文缩写命名 + ✅/🔴送中 + Mbps · ms（注意：Karing 不支持订阅内 dialer-proxy / fallback，链式自建/家宽请用 FlClash / CMFA / 小火箭）', url: `${{baseUrl}}/sub/${{tok}}/karing.yaml` }},
     {{ plat: ['ios'], tag: 'iOS 小火箭 · 节点', title: '🚀 Shadowrocket 聚合订阅', desc: '自动打标 ✅ 干净节点与 Mbps 带宽，刷新订阅即同步最新干净池', url: `${{baseUrl}}/sub/${{tok}}/shadowrocket.yaml` }},
     {{ plat: ['ios'], tag: 'iOS 小火箭 · 规则', title: '⚙️ Shadowrocket 远程配置 (.conf)', desc: '方案 B（首页 PROXY + AI 自动粘性美国 ^✅ 动态正则，一次导入免维护）', url: `${{baseUrl}}/sub/${{tok}}/shadowrocket.conf?rulesets=1` }},
     {{ plat: ['android'], tag: 'Android Surfboard', title: '🏄 Surfboard 托管配置 (.conf)', desc: '自带 6h #!MANAGED-CONFIG 自动更新 + 粘性 fallback + 防送中规则', url: `${{baseUrl}}/sub/${{tok}}/surfboard.conf` }},
